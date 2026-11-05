@@ -1,0 +1,14 @@
+extends: [chairman/base.yaml]
+mode: eval
+# Set evaluation.model_directory to the folder created by train_ppo.
+# Evaluation always disables reset curriculum and snapshot disk I/O.
+environment:
+  reset_curriculum: false
+  enable_disk_load: false
+  enable_disk_save: false
+evaluation:
+  model_directory: outputs/chairman/REPLACE_WITH_TRAINING_RUN
+  episodes: 64
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum

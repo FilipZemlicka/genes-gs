@@ -1,0 +1,8 @@
+extends: [chairman/base.yaml]
+mode: train
+training:
+  model_name: g1_multi_ppo
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  checkpoint: null

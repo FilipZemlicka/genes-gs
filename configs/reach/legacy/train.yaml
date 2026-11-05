@@ -1,0 +1,16 @@
+extends: [chairman/legacy/base.yaml]
+task:
+  name: reach
+  target_frame: world
+  target_noise:
+    low: [-0.1, -0.1, -0.1]
+    high: [0.1, 0.1, 0.1]
+  stages:
+    - name: reach_target
+      metric: hand
+      target_offset: [0.7, -0.2, 1.0]
+      success_distance: 0.08
+      hold_steps: 3
+      timeout_steps: 500
+reset_curriculum:
+  enabled: false

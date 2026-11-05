@@ -1,0 +1,16 @@
+extends: [chairman/eval_ppo.yaml]
+mode: eval_video
+# Uses evaluation.model_directory + video.checkpoint.
+# Select video.view: third_person or robot in base.yaml or via CLI override.
+environment:
+  num_envs: 1
+evaluation:
+  model_directory: outputs/chairman/REPLACE_WITH_TRAINING_RUN
+video:
+  checkpoint: checkpoint_000000102400.pt
+  view: third_person
+  seconds: 20.0
+  stop_on_done: true
+  fps: 25
+  width: 640
+  height: 480

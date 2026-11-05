@@ -1,0 +1,7 @@
+numpy>=1.24
+PyYAML>=6.0
+matplotlib>=3.5
+torch>=2.2
+pytest>=8.0
+# Physics: install Genesis separately in its existing environment.
+# Visual observations: use the existing gs_playground environment.

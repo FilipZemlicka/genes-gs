@@ -1,0 +1,57 @@
+task: chairman
+policy_config: chairman/policies/ppo
+output_directory: outputs/chairman
+environment:
+  backend: cuda
+  num_envs: 64
+  headless: true
+  free_base: true
+  seed: 1
+  dt: 0.005
+  decimation: 4              # policy period = dt * decimation; default 50 Hz
+  env_spacing: [3.0, 3.0]
+  robot_position: [0.0, 0.0, 0.8]
+  chair_position: [0.9, 0.0, 0.03]
+  motion_checkpoint: data/robot/g1/policies/motion.pt
+  stage_time_limits: [16, 8, 6, 16, 4, 4]
+  reset_curriculum: true
+  snapshot_probability: 0.1
+  snapshot_capacity: 1024
+  stage0_reset_probability: 0.2
+  enable_disk_load: false
+  enable_disk_save: false
+  disk_save_probability: 0.01
+  snapshot_directory: outputs/snapshots/chairman
+training:
+  model_name: g1_multi_ppo
+  iterations: 1000             # additional updates, also when resuming
+  rollout_steps: 32
+  save_interval: 50
+  checkpoint: null             # optional full checkpoint path for resume
+evaluation:
+  model_directory: outputs/chairman/REPLACE_WITH_TRAINING_RUN
+  checkpoint_pattern: checkpoint_*.pt
+  episodes: 64                # one episode per env; <= num_envs
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum      # sum, mean, or a policy name, e.g. right_arm
+  seed: 1
+  output_directory: null      # null = model_directory/evaluation_<timestamp>
+video:
+  checkpoint: checkpoint_000000102400.pt  # relative to model_directory, or absolute
+  output: null               # null = model_directory/videos/<checkpoint>_<view>_<timestamp>.mp4
+  view: third_person         # third_person or robot
+  seconds: 20.0
+  stop_on_done: true
+  fps: 25
+  width: 640
+  height: 480
+  fov: 60.0
+  third_person:
+    position: [2.6, -3.0, 1.9]
+    look_at: [0.45, 0.0, 0.8]
+  robot:
+    link: head_link
+    # G1 head_link's frame is below its visual head; the eyes are about +0.5 m in Z.
+    position_offset: [0.12, 0.0, 0.50]
+    look_at_offset: [1.12, 0.0, 0.25]

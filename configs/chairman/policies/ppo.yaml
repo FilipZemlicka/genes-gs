@@ -1,0 +1,93 @@
+# New ChairmanEnv: six independent actors, critics and optimizers.
+name: multi_ppo
+# Task functions, stages and weights default to task/chairman/rewards.py.
+# Optional per-term overrides, e.g. RightHandDistanceReward: {stages: [0, 1]}.
+reward_terms: {}
+# Optional policies.<name>.rewards replaces that policy's task weight map.
+# Example: right_arm.rewards: {RightHandDistanceReward: 2.0, PolicyDeltaAction_right_arm: -0.02}
+defaults:
+  actor_hidden_dims: [256, 128]
+  critic_hidden_dims: [256, 128]
+  activation: elu  # elu, relu, tanh, silu
+  learning_rate: 0.0003
+  initial_std: 0.5  # standard deviation before tanh and physical action scaling
+  gamma: 0.99
+  gae_lambda: 0.95
+  clip_ratio: 0.2
+  value_coef: 0.5
+  entropy_coef: 0.005
+  max_grad_norm: 1.0
+  epochs: 4
+  minibatch_size: 512
+policies:
+  right_arm:
+    actor_hidden_dims: [256, 128]
+    learning_rate: 0.0003
+    observations:
+      - projected_gravity
+      - chair_position
+      - right_hand_position
+      - stage
+      - {field: joint_position, group: right_arm}
+      - {field: joint_velocity, group: right_arm}
+      - {field: previous_action, group: right_arm}
+  right_fingers:
+    actor_hidden_dims: [128, 64]
+    critic_hidden_dims: [128, 64]
+    learning_rate: 0.0002
+    observations:
+      - chair_position
+      - right_hand_position
+      - stage
+      - {field: joint_position, group: right_fingers}
+      - {field: joint_velocity, group: right_fingers}
+      - {field: previous_action, group: right_fingers}
+  left_arm:
+    actor_hidden_dims: [256, 128]
+    learning_rate: 0.0003
+    observations:
+      - projected_gravity
+      - chair_position
+      - left_hand_position
+      - stage
+      - {field: joint_position, group: left_arm}
+      - {field: joint_velocity, group: left_arm}
+      - {field: previous_action, group: left_arm}
+  left_fingers:
+    actor_hidden_dims: [128, 64]
+    critic_hidden_dims: [128, 64]
+    learning_rate: 0.0002
+    observations:
+      - chair_position
+      - left_hand_position
+      - stage
+      - {field: joint_position, group: left_fingers}
+      - {field: joint_velocity, group: left_fingers}
+      - {field: previous_action, group: left_fingers}
+  waist:
+    actor_hidden_dims: [128, 64]
+    learning_rate: 0.0003
+    observations:
+      - projected_gravity
+      - base_angular_velocity
+      - chair_position
+      - stage
+      - {field: joint_position, group: waist}
+      - {field: joint_velocity, group: waist}
+      - {field: previous_action, group: waist}
+  walking:
+    actor_hidden_dims: [256, 128]
+    learning_rate: 0.0003
+    observations:
+      - base_linear_velocity
+      - base_angular_velocity
+      - projected_gravity
+      - base_height
+      - chair_position
+      - chair_heading
+      - stage
+      - {field: joint_position, group: legs}
+      - {field: joint_velocity, group: legs}
+      - {field: previous_action, group: walking}
+# Each policy can also override critic_observations with its own list.
+# Input dimensions follow the selected fields; output dimensions follow joint names.

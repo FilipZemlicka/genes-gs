@@ -1,0 +1,61 @@
+{
+  "waist": {
+    "CenteredUpperBodyCOMReward": 1.0,
+    "TerminationCfg": -10.0,
+    "FaceChairAllStagesReward": 0.3,
+    "WaistVelocityPenalty": -0.2,
+    "PulledChairStillnessReward": -0.1,
+    "PolicyDeltaAction_waist": -0.2
+  },
+  "right_arm": {
+    "RightStage0ArmPoseReward": 1.0,
+    "ArmStageProgressReward": 1.0,
+    "RightHandDistanceReward": 1.2,
+    "RightHandOrientationReward": 0.8,
+    "RightArmVelocityPenalty": -0.1,
+    "RightStage3HandDriftPenalty": -0.1,
+    "PullChairReward": 0.25,
+    "PulledChairStillnessReward": -0.1,
+    "KeepChairStillPenaltyArms": -1.0,
+    "PolicyDeltaAction_right_arm": -0.02
+  },
+  "left_arm": {
+    "LeftStage0ArmPoseReward": 1.0,
+    "ArmStageProgressReward": 1.0,
+    "LeftHandDistanceReward": 1.2,
+    "LeftHandOrientationReward": 0.8,
+    "LeftArmVelocityPenalty": -0.1,
+    "LeftStage3HandDriftPenalty": -0.1,
+    "PullChairReward": 0.25,
+    "PulledChairStillnessReward": -0.1,
+    "KeepChairStillPenaltyArms": -1.0,
+    "PolicyDeltaAction_left_arm": -0.02
+  },
+  "right_fingers": {
+    "RightOpenFingersReward": 0.5,
+    "FingerStageProgressReward": 0.5,
+    "RightStage2FingerJointPositionReward": 1.0,
+    "RightReleaseFingersReward": 1.0,
+    "PulledChairStillnessReward": -0.1,
+    "PolicyDeltaAction_right_fingers": -0.01
+  },
+  "left_fingers": {
+    "LeftOpenFingersReward": 0.5,
+    "FingerStageProgressReward": 0.5,
+    "LeftStage2FingerJointPositionReward": 1.0,
+    "LeftReleaseFingersReward": 1.0,
+    "PulledChairStillnessReward": -0.1,
+    "PolicyDeltaAction_left_fingers": -0.01
+  },
+  "walking": {
+    "ApproachAndStandReward": 2.0,
+    "PelvisFacingChairReward": 0.15,
+    "DirectionStageProgressReward": 1.0,
+    "Stage3ReverseVelocityReward": 2.0,
+    "PullChairReward": 1.25,
+    "PulledChairStillnessReward": -0.1,
+    "StayNearAnchorReward": 0.15,
+    "PolicyDeltaAction_walking": -0.1,
+    "KeepChairStillPenaltyWalk": -1.0
+  }
+}
