@@ -1,9 +1,25 @@
+# Python environments and generated files
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
+venv/
+*.egg-info/
+
+# Local credentials
 .env
-outputs/
-logs/
-runs/
-data/rooms/
+.env.*
+!.env.example
+.aws/
+
+# Training/evaluation artifacts
+/outputs/
+/logs/
+/runs/
+
+# Large mesh distributed separately
+/data/
+
+.DS_Store
