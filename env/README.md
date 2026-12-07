@@ -1,5 +1,9 @@
 # ChairmanEnv — aktuální základ prostředí
 
+`chairman_env_sk.py:ChairmanEnvSK` poskytuje nad stejným prostředím multi-agent
+rozhraní pro šest politik skrl IPPO. Spouští se přes `main_skrl.py`; rozhraní,
+konfigurace a příkazy popisuje [návod skrl](../configs/chairman_skrl/README.md).
+
 ```text
 main.py: Scenario + zatím náhodné akce
     ↓ 34 hodnot pro každý paralelní svět
@@ -15,15 +19,29 @@ obs: tensor [num_envs, 138] pro další vstup neuronky
 
 ```python
 with ChairmanEnv(scenario) as env:
-    obs = env.reset()
+    obs, rewards = env.reset()
     actions = env.action_space.sample(env.num_envs)  # nebo neural_network(obs)
-    obs = env.step(actions)
+    obs, rewards = env.step(actions)
 ```
 
-`reset()` i `step()` vracejí tensor pozorování. Stage checkery, časové limity,
-přechody a automatické resety už běží po každém řídicím kroku. `env.last_step_info`
-obsahuje výsledky kontroly a také `reward_state`, `actions`, `previous_actions`
-pro výpočet odměn ze stavu před přechodem/resetem. Reward funkce jsou převedené z původního systému; konfigurovaný výpočet volá `MultiPPO.collect()`.
+`reset()` i `step()` vracejí dvojici `(obs, rewards)`. `obs` je tensor
+`[num_envs, num_observations]`; `rewards` je slovník s klíči `waist`, `right_arm`,
+`left_arm`, `right_fingers`, `left_fingers`, `walking`, každý s tensorem `[num_envs]`.
+Každá politika tak dostává svou odměnu pro každý svět. Při `reset()` jsou všechny
+odměny nulové, protože se neprovedla žádná akce; i částečný reset vrací celý batch.
+
+RewardManager vlastní prostředí jako `env.reward_manager`. Výchozí váhy se
+načítají z task tříd, konfiguraci můžeš předat přes `reward_config=cfg` při
+vytvoření prostředí nebo změnit přes `env.configure_rewards(cfg)`.
+Prostředí samo zapne potřebné kontakty, kloubové cíle a inertial data.
+`step()` spočítá odměny jednou a uloží je také do `env.rewards`.
+`env.reward_manager.last_components` obsahuje jednotlivé složky.
+
+Stage checkery, časové limity, přechody a auto-resety běží po každém řídicím
+kroku. Odměna patří dokončenému kroku před resetem, zatímco `obs` může již
+obsahovat počáteční pozorování nové epizody. `env.last_step_info` zachovává
+výsledky checkerů, terminální pozorování a snapshot pro odměny.
+PPO přebírá hotové odměny z `step()`; samo RewardManager nevytváří ani nevolá.
 
 `action_space` a `observation_space` jsou jednoduché Torch popisy s `shape`,
 `low`, `high`; nejde o Gymnasium. Rozměry neobsahují batch. Vstupy a výstupy
@@ -40,7 +58,7 @@ prostředí mají vždy první rozměr `num_envs`, i když jde o jediný svět.
 
 Úhly jsou absolutní cílové polohy, nikoli normalizované akce ani přírůstky.
 Příkazy chůze jsou vztažené k tělu robota; `yaw_rate` není cílový úhel natočení.
-Meze pro horní tělo se načtou z URDF, meze chůze z pohybové politiky. `step()`
+Meze pro horní tělo určuje `RobotConfig` (případně URDF), meze příkazů chůze pohybová politika. `step()`
 akce omezí na tyto meze. Pořadí lze číst přes `env.action_names`.
 
 Periodu řízení určuje `environment.dt * environment.decimation`. Výchozí
@@ -52,6 +70,22 @@ Rekurentní paměť i fázi chůze vlastní
 `WalkingController`; reset prostředí je vynuluje pouze pro resetované světy.
 Na disku je existující export `data/robot/g1/policies/motion.pt`. Jiný kompatibilní
 TorchScript export lze zadat přes `motion_checkpoint` nebo `--motion-checkpoint`.
+
+Veškerý kód chůze je v `utils/walk.py`: načtení modelu, příprava 47 vstupních
+hodnot, LSTM inference, limity nohou a správa paměti. Použití mimo prostředí:
+
+```python
+from utils.walk import WalkingController
+
+walker = WalkingController(num_envs=2, device="cuda", control_dt=0.02)
+leg_targets = walker.walk(command, state.robot)  # command [2, 3] -> cíle [2, 12]
+walker.reset([1])                              # pouze paměť druhého envu
+```
+
+Instanci vytvoř jednou a používej ji opakovaně. `walk()` neposouvá fyziku;
+`ChairmanEnv` spojí cíle nohou s akcemi horního těla a předá je Genesis.
+Indexy kloubů se připraví jednou pro každé pořadí názvů ve `RobotState`.
+`capture_state` a `restore_state` zachovávají paměť chůze při curriculum snapshotech.
 
 ## Observation space: 138 hodnot
 
@@ -81,8 +115,8 @@ from copy import deepcopy
 scene = deepcopy(env.get_state())
 scene.robot.position[:, 2] = 0.8
 scene.assets["chair"].position[:, 0] = 1.2
-obs = env.reset(scene)
-obs = env.reset(env_ids=[1], stage0_only=True)  # počáteční stav pouze pro svět 1
+obs, rewards = env.reset(scene)
+obs, rewards = env.reset(env_ids=[1], stage0_only=True)  # pouze svět 1, nulové odměny
 ```
 
 Reset nastaví scénu přes nové rozhraní Genesis, vyčistí pohybovou paměť,

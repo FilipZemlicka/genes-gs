@@ -1,7 +1,12 @@
 # Trénink a evaluace podle konfigurace
 
+Větev se šesti politikami přes knihovnu **skrl IPPO** se spouští přes
+`main_skrl.py`; její kompletní konfigurace a příklady jsou v
+[chairman_skrl/README.md](chairman_skrl/README.md).
+
 ```text
 configs/
+├── g1.py                       # jediná fyzická konfigurace G1 (RobotConfig)
 └── chairman/
     ├── train_ppo.yaml          # skutečný trénink šesti PPO sítí
     ├── eval_ppo.yaml           # všechny checkpointy → CSV + šest grafů
@@ -10,11 +15,34 @@ configs/
     └── policies/ppo.yaml       # architektury sítí, vstupy a PPO hyperparametry
 ```
 
-Další úloha má vlastní složku `configs/<task>/`. Reward funkce, výchozí váhy a
+G1 se nastavuje v `configs/g1.py`. `G1_CONFIG` je instance `core.robot.RobotConfig`;
+tabulka `JOINTS` definuje pro každý kloub `(kp, kd, torque_limit, lower_limit,
+upper_limit, initial_position)`. Z ní se odvozují všechny kloubové parametry
+i jejich pořadí. Soubor obsahuje také cesty k URDF, modelu chůze a Gaussian
+souborům, jména linků, výchozí pózu a volby importu.
+
+```python
+from configs.g1 import make_g1_config
+
+robot = make_g1_config()              # pevná základna podle původního configu
+walking_robot = make_g1_config(fixed=False)
+```
+
+Každé volání vrátí nezávislou kopii konfigurace. `main.py` i joint demo používají
+tento zdroj; běhové `free_base`, `robot_position` a případně `robot_urdf` ho mohou
+přepsat. Python kód v `data/robot/g1` není; jména a parametry se importují přímo
+z `configs.g1`, inference chůze je v `utils/walk.py`, mapování splatů v
+`utils/gaussians.py` a obecné čtení URDF limitů v `utils/urdf.py`.
+Původní actuator `stiffness/damping` jsou zde `kp/kd`;
+pasivní `stiffness/damping` se ponechávají modelu. Globální přepínače kolizí
+patří do `Scenario`. USD/MJCF a volby pro jiné simulátory nejsou součástí
+konfigurace používané tímto Genesis URDF rozhraním.
+
+Další úloha má vlastní složku `configs/<task>/`. Reward třídy, výchozí váhy a
 stages patří do `task/chairman/rewards.py`; `policies/ppo.yaml` je může přepsat.
 Tyto soubory se samostatně načítají do checkpointu, aby evaluace používala
 stejnou architekturu, výběr pozorování a konfiguraci rewardů jako trénink.
-Samotné Python reward funkce se do checkpointu nekopírují: evaluace používá
+Samotné Python reward třídy se do checkpointu nekopírují: evaluace používá
 aktuální task kód, proto pro srovnání modelů zachovej jeho verzi.
 
 Všechny příkazy spusť z `genes-gs_v2`, případně použij absolutní cestu k main.py.
@@ -34,6 +62,7 @@ Trénink volá `collect()` a `update()` s aktivními gradienty. Každý běh vyt
 
 - `config.yaml` a `policy_config.yaml`;
 - `metrics.jsonl` s odměnou a loss pro každou politiku;
+- `tensorboard/` s event soubory;
 - počáteční `checkpoint_000000000000.pt`, periodické checkpointy a poslední model.
 
 Číslo checkpointu je celkový počet přechodů všech envů, tedy
@@ -49,6 +78,35 @@ Trénink už používá jejich skutečné hodnoty a per-policy váhy; úspěšno
 na učení a případném dalším ladění odměn.
 Výchozí časy stages jsou 16, 8, 6, 16, 4, 4 s, timeout nastává při jejich překročení.
 Podmínky a pevné referenční body židle popisuje [task README](../task/chairman/README.md).
+
+## TensorBoard
+
+`chairman` i `chairman_skrl` zapisují metriky po každém rolloutu.
+Příkaz spusť ve stejném prostředí jako trénink.
+
+```bash
+tensorboard --logdir outputs
+```
+
+Osa X je `env_steps`, součet řídicích kroků všech prostředí. Zápis lze vypnout
+přes `training.tensorboard=false`.
+
+- `stages/` sleduje obsazenost, dokončené pokusy, úspěchy, timeouty, důvody
+  ukončení a průměrnou dobu pokusu. Úspěšnost fáze počítá z jejích dokončených
+  pokusů. Při nulovém počtu pokusů se bod aktuální úspěšnosti vynechá.
+- `episodes/` sleduje úspěšnost celé úlohy, délku a součet odměn za epizodu.
+  Pro úspěšnost od začátku úlohy použij `episodes/from_stage_0/`. Curriculum
+  může resetovat prostředí rovnou do pozdější fáze.
+- `reward_terms/` ukazuje průměr každé používané složky před vážením.
+  `active_mean` bere jen kroky ve fázích, kde je složka aktivní.
+  `all_steps_mean` zahrnuje i nulové hodnoty z ostatních fází.
+  `reward_contributions/` ukazuje vážený příspěvek pro každou politiku.
+- `curriculum/` sleduje pro každou fázi obsazenost banky v RAM, počet nově
+  zaznamenaných snapshotů a počet zapsaných či načtených z disku v tomto běhu.
+- `performance/` ukazuje propustnost, časy a při tréninku na CUDA i paměť.
+  `fps` je počet přechodů všech prostředí za skutečnou sekundu sběru a aktualizace.
+- `policies/` a `actions/` ukazují odměny a optimalizační metriky politik,
+  průměrné hodnoty a změny povelů a podíl povelů blízko limitu.
 
 ## Evaluace všech checkpointů
 

@@ -202,8 +202,7 @@ def check_stage3(state: SceneState, scenario: Scenario | None=None, *, context=N
     failed |= ctx.failure("stage3_drift_failure",idx,ctx.held("stage3_drift",idx,drift,seconds=.15))
     chair = state.assets["chair"].links
     chair_pos = _position(chair,"base_link",idx)
-    moved = ((INITIAL_CHAIR_POSITION[0]-chair_pos[:,0] >= CHAIR_PULL_DISTANCE_THRESHOLD)
-             & ((chair_pos-ctx.tensor(TARGET_CHAIR_POSITION,dtype=chair_pos.dtype)).norm(dim=-1) <= POS_THRESHOLD))
+    moved = ((chair_pos-ctx.tensor(TARGET_CHAIR_POSITION,dtype=chair_pos.dtype)).norm(dim=-1) <= POS_THRESHOLD)
     standing = _velocity(state.robot.links,"pelvis",idx)[:,:2].norm(dim=-1) < VELOCITY_THRESHOLD
     chair_still = _velocity(chair,"base_link",idx).norm(dim=-1) < VELOCITY_THRESHOLD
     condition = (~failed & ~drift & pose["hands_near"] & pose["orientations_correct"]

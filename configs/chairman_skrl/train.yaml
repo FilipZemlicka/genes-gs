@@ -1,0 +1,4 @@
+extends:
+- chairman_skrl/base.yaml
+mode: train
+

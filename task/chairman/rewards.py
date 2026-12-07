@@ -1,19 +1,18 @@
-"""Chairman staged reward formulas, names, stages and per-policy weights.
+"""Chairman reward classes with constructor-time stages, parameters and weights.
 
 Names match the original reward_functions list. Weights follow the old
 chairman_separate/train_ppo.yaml (direction -> walking). No MetaSim runtime is
-needed. History, masks, caches and URDF mass geometry live in utils.
+needed. Stateful terms own their history; utils aggregates the batched values.
 """
 import math
 from functools import lru_cache
 import torch
 import torch.nn.functional as F
 
-from utils.rewards import RewardContext, reward_term
-from utils.kinematics import upper_body_center_of_mass
-from utils.config import ROOT
-from data.robot.g1.spec import UPPER_JOINT_NAMES, LEG_JOINT_NAMES
+from utils.rewards import RewardContext, RewardTerm, StatefulRewardTerm
+from configs.g1 import JOINT_LIMITS, UPPER_JOINT_NAMES, LEG_JOINT_NAMES
 from .checker import STAGE2_FINGER_JOINT_TARGETS, INITIAL_CHAIR_POSITION, TARGET_CHAIR_POSITION, CHAIR_FINAL_DISTANCE, _chair_back, _forward
+
 
 _ARM_TARGETS = {
     side: {f'{side}_{joint}_joint': value for joint,value in (
@@ -84,47 +83,104 @@ def _positive(**values):
             raise ValueError(f'{name} must be finite and positive')
 
 
-def _com_error(ctx):
-    if 'com_error' not in ctx.cache:
-        path = ctx.checks.get('robot_urdf',ROOT/'data/robot/g1/urdf/g1_mygym.urdf')
-        com = upper_body_center_of_mass(ctx.state.robot,path,ctx.checks.get('robot_scale',1.))
-        ctx.cache['com_error'] = com[:,:2]-_p(ctx,'pelvis')[:,:2]
-    return ctx.cache['com_error']
+class TerminationCfg(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={'waist': -10.0})
+
+    def __call__(self, ctx: RewardContext):
+        if 'term' in ctx.checks:
+            return ctx.checks['term'].to(ctx.state.robot.joints.position.dtype)
+        neck = (_p(ctx, 'left_shoulder_roll_link')[:, 2] + _p(ctx, 'right_shoulder_roll_link')[:, 2]) / 2
+        return (neck < 0.4).to(ctx.state.robot.joints.position.dtype)
 
 
-@reward_term(name='TerminationCfg',weights={'waist':-10.})
-def termination_penalty(ctx: RewardContext):
-    if 'term' in ctx.checks:
-        return ctx.checks['term'].to(ctx.state.robot.joints.position.dtype)
-    neck = (_p(ctx,'left_shoulder_roll_link')[:,2]+_p(ctx,'right_shoulder_roll_link')[:,2])/2
-    return (neck < .4).to(ctx.state.robot.joints.position.dtype)
+class WaistStageProgressReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.zeros()
 
 
-@reward_term(name='WaistStageProgressReward')
-def waist_stage_progress(ctx):
-    return ctx.zeros()
+class ArmStageProgressReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={'right_arm': 1.0, 'left_arm': 1.0})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.tensor((0, 1, 1, 1, 1, 2))[ctx.state.stage.clamp(0, 5)]
 
 
-@reward_term(name='ArmStageProgressReward',weights={'right_arm':1.,'left_arm':1.})
-def arm_stage_progress(ctx):
-    return ctx.tensor((0,1,1,1,1,2))[ctx.state.stage.clamp(0,5)]
+class FingerStageProgressReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={'right_fingers': 0.5, 'left_fingers': 0.5})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.tensor((0, 0, 1, 1, 2, 2))[ctx.state.stage.clamp(0, 5)]
 
 
-@reward_term(name='FingerStageProgressReward',weights={'right_fingers':.5,'left_fingers':.5})
-def finger_stage_progress(ctx):
-    return ctx.tensor((0,0,1,1,2,2))[ctx.state.stage.clamp(0,5)]
+class DirectionStageProgressReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={'walking': 1.0})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.tensor((0, 0, 0, 1, 2, 2))[ctx.state.stage.clamp(0, 5)]
 
 
-@reward_term(name='DirectionStageProgressReward',weights={'walking':1.})
-def direction_stage_progress(ctx):
-    return ctx.tensor((0,0,0,1,2,2))[ctx.state.stage.clamp(0,5)]
+class CenteredUpperBodyCOMReward(RewardTerm):
+    def __init__(self, *, stages=None, sigma=0.05, root_link='torso_link', reference_link='pelvis'):
+        super().__init__(stages=stages, weights={'waist': 1.0}, link_inertials=True)
+        _positive(sigma=sigma)
+        if any(not isinstance(name, str) or not name.strip() for name in (root_link, reference_link)):
+            raise ValueError('COM root_link and reference_link must be nonempty link names')
+        self.sigma = sigma
+        self.root_link = root_link
+        self.reference_link = reference_link
 
+    def center_of_mass(self, ctx: RewardContext):
+        """Mass-weighted COM of the loaded model's subtree, using solver data."""
+        key = ('subtree_com', self.root_link)
+        if key not in ctx.cache:
+            links = ctx.state.robot.links
+            if links.center_of_mass is None or links.mass is None:
+                raise ValueError('COM reward requires get_state(include_link_inertials=True)')
+            layout_key = ('com_links', links.names, links.parent_names, self.root_link)
+            if layout_key not in ctx.static_cache:
+                if self.root_link not in links.names or len(links.parent_names) != len(links.names):
+                    raise ValueError(f'COM requires model topology and root link {self.root_link!r}')
+                children = {}
+                for name, parent in zip(links.names, links.parent_names):
+                    children.setdefault(parent, []).append(name)
+                selected, pending = set(), [self.root_link]
+                while pending:
+                    name = pending.pop()
+                    if name not in selected:
+                        selected.add(name)
+                        pending.extend(children.get(name, ()))
+                ctx.static_cache[layout_key] = torch.tensor(
+                    [i for i, name in enumerate(links.names) if name in selected],
+                    dtype=torch.long, device=links.position.device,
+                )
+            ids = ctx.static_cache[layout_key]
+            if links.center_of_mass.shape != links.position.shape:
+                raise ValueError('Link COM positions must have shape [num_envs, num_links, 3]')
+            if links.mass.shape not in ((len(links.names),), links.position.shape[:2]):
+                raise ValueError('Link masses must have shape [num_links] or [num_envs, num_links]')
+            positions = links.center_of_mass.index_select(1, ids)
+            masses = links.mass.index_select(-1, ids)
+            total_mass = masses.sum(-1, keepdim=True)
+            com = (positions * masses[..., None]).sum(1) / total_mass
+            ctx.cache[key] = com
+        return ctx.cache[key]
 
-@reward_term(name='CenteredUpperBodyCOMReward',weights={'waist':1.})
-def waist_posture(ctx,sigma=.05):
-    _positive(sigma=sigma)
-    reward = torch.exp(-.5*_com_error(ctx).square().sum(-1)/(sigma*sigma))
-    return torch.nan_to_num(reward,nan=0.,posinf=0.,neginf=0.)
+    def com_error(self, ctx: RewardContext):
+        key = ('com_error', self.root_link, self.reference_link)
+        if key not in ctx.cache:
+            ctx.cache[key] = self.center_of_mass(ctx)[:, :2] - _p(ctx, self.reference_link)[:, :2]
+        return ctx.cache[key]
+
+    def __call__(self, ctx: RewardContext):
+        reward = torch.exp(-0.5 * self.com_error(ctx).square().sum(-1) / (self.sigma * self.sigma))
+        return torch.nan_to_num(reward, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 def _facing(ctx,link,angle,*,squared=False):
@@ -143,108 +199,185 @@ def _facing(ctx,link,angle,*,squared=False):
     return torch.nan_to_num(reward,nan=-1.,posinf=1.,neginf=-1.)
 
 
-@reward_term(name='FaceChairAllStagesReward',weights={'waist':.3})
-def face_chair(ctx,zero_reward_angle_degrees=20.):
-    return _facing(ctx,'torso_link',zero_reward_angle_degrees)
+class FaceChairAllStagesReward(RewardTerm):
+    def __init__(self, *, stages=None, zero_reward_angle_degrees=10.0):
+        super().__init__(stages=stages, weights={'waist': 0.3})
+        _positive(zero_reward_angle_degrees=zero_reward_angle_degrees)
+        self.zero_reward_angle_degrees = zero_reward_angle_degrees
+
+    def __call__(self, ctx: RewardContext):
+        return _facing(ctx, 'torso_link', self.zero_reward_angle_degrees)
 
 
-@reward_term(name='PelvisFacingChairReward',weights={'walking':.15})
-def pelvis_facing_chair(ctx,zero_reward_angle_degrees=30.):
-    return _facing(ctx,'pelvis',zero_reward_angle_degrees,squared=True)
+class PelvisFacingChairReward(RewardTerm):
+    def __init__(self, *, stages=None, zero_reward_angle_degrees=30.0):
+        super().__init__(stages=stages, weights={'walking': 0.15})
+        _positive(zero_reward_angle_degrees=zero_reward_angle_degrees)
+        self.zero_reward_angle_degrees = zero_reward_angle_degrees
+
+    def __call__(self, ctx: RewardContext):
+        return _facing(ctx, 'pelvis', self.zero_reward_angle_degrees, squared=True)
 
 
 def _speed_penalty(ctx,names,speed_limit,full_penalty_speed):
-    if not math.isfinite(speed_limit) or speed_limit < 0 or not math.isfinite(full_penalty_speed) or full_penalty_speed <= speed_limit:
-        raise ValueError('full_penalty_speed must exceed a nonnegative speed_limit')
     speed = _joints(ctx,names,velocity=True).abs().amax(-1)
     return ((speed-speed_limit)/(full_penalty_speed-speed_limit)).clamp(0,1)
 
 
-@reward_term(name='WaistVelocityPenalty',weights={'waist':-.2})
-def waist_velocity(ctx,speed_limit=.8,full_penalty_speed=2.):
-    return _speed_penalty(ctx,[n for n in ctx.state.robot.joints.names if n.startswith('waist_')],speed_limit,full_penalty_speed)
+class WaistVelocityPenalty(RewardTerm):
+    def __init__(self, *, stages=None, speed_limit=0.8, full_penalty_speed=2.0):
+        super().__init__(stages=stages, weights={'waist': -0.2})
+        _positive(full_penalty_speed=full_penalty_speed)
+        if not math.isfinite(speed_limit) or speed_limit < 0:
+            raise ValueError("speed_limit must be finite and nonnegative")
+        if full_penalty_speed <= speed_limit:
+            raise ValueError("full_penalty_speed must exceed speed_limit")
+        self.speed_limit = speed_limit
+        self.full_penalty_speed = full_penalty_speed
+
+    def __call__(self, ctx: RewardContext):
+        return _speed_penalty(ctx, [n for n in ctx.state.robot.joints.names if n.startswith('waist_')], self.speed_limit, self.full_penalty_speed)
 
 
-@reward_term(name='ApproachAndStandReward',stages=(0,1,2),weights={'walking':2.})
-def approach_chair(ctx,target_speed=.5,slowdown_distance=.10,velocity_sigma=.25,progress_weight=.5):
-    _positive(slowdown_distance=slowdown_distance,velocity_sigma=velocity_sigma)
-    if not math.isfinite(target_speed) or target_speed < 0 or not math.isfinite(progress_weight) or not 0 <= progress_weight <= 1:
-        raise ValueError('target_speed must be nonnegative and progress_weight must lie in [0, 1]')
-    target = _p(ctx,'base_link',chair=True)[:,:2]+CHAIR_FINAL_DISTANCE*_chair_back(_q(ctx,'base_link',chair=True))
-    delta = target-_p(ctx,'pelvis')[:,:2]
-    distance = delta.norm(dim=-1)
-    direction = delta/distance[:,None].clamp_min(1.e-6)
-    fraction = (distance/slowdown_distance).clamp(0,1)
-    velocity = _v(ctx,'pelvis')[:,:2]
-    tracking = torch.exp(-.5*((velocity-direction*(target_speed*fraction)[:,None]).norm(dim=-1)/velocity_sigma).square())
-    signed = ((velocity*direction).sum(-1)/target_speed).clamp(-1,1) if target_speed>0 else torch.zeros_like(distance)
-    mix = progress_weight*fraction
-    return torch.nan_to_num((1-mix)*tracking+mix*signed,nan=-1.,posinf=1.,neginf=-1.)
+class ApproachAndStandReward(RewardTerm):
+    def __init__(self, *, stages=(0, 1, 2), target_speed=0.5, slowdown_distance=0.1, velocity_sigma=0.25, progress_weight=0.5):
+        super().__init__(stages=stages, weights={'walking': 2.0})
+        _positive(slowdown_distance=slowdown_distance, velocity_sigma=velocity_sigma)
+        if not math.isfinite(target_speed) or target_speed < 0:
+            raise ValueError("target_speed must be finite and nonnegative")
+        if not math.isfinite(progress_weight) or not 0 <= progress_weight <= 1:
+            raise ValueError("progress_weight must lie in [0, 1]")
+        self.target_speed = target_speed
+        self.slowdown_distance = slowdown_distance
+        self.velocity_sigma = velocity_sigma
+        self.progress_weight = progress_weight
+
+    def __call__(self, ctx: RewardContext):
+        target = _p(ctx, 'base_link', chair=True)[:, :2] + CHAIR_FINAL_DISTANCE * _chair_back(_q(ctx, 'base_link', chair=True)) 
+        delta = target - _p(ctx, 'pelvis')[:, :2]
+        distance = delta.norm(dim=-1)
+        direction = delta / distance[:, None].clamp_min(1e-06)
+        fraction = (distance / self.slowdown_distance).clamp(0, 1)
+        velocity = _v(ctx, 'pelvis')[:, :2]
+        tracking = torch.exp(-0.5 * ((velocity - direction * (self.target_speed * fraction)[:, None]).norm(dim=-1) / self.velocity_sigma).square())
+        signed = ((velocity * direction).sum(-1) / self.target_speed).clamp(-1, 1) if self.target_speed > 0 else torch.zeros_like(distance)
+        mix = self.progress_weight * fraction
+        return torch.nan_to_num((1 - mix) * tracking + mix * signed, nan=-1.0, posinf=1.0, neginf=-1.0)
 
 
-@reward_term(name='Stage3ReverseVelocityReward',stages=(3,),weights={'walking':2.})
-def reverse_velocity(ctx,target_speed=.35,slowdown_distance=.20,velocity_sigma=.12):
-    delta = ctx.tensor(TARGET_CHAIR_POSITION[:2])-_p(ctx,'base_link',chair=True)[:,:2]
-    distance = delta.norm(dim=-1)
-    direction = delta/distance[:,None].clamp_min(1.e-6)
-    reference = direction*(target_speed*(distance/slowdown_distance).clamp(0,1))[:,None]
-    return torch.exp(-.5*((_v(ctx,'pelvis')[:,:2]-reference).norm(dim=-1)/velocity_sigma).square())
+class Stage3ReverseVelocityReward(RewardTerm):
+    def __init__(self, *, stages=(3,), target_speed=0.35, slowdown_distance=0.2, velocity_sigma=0.12):
+        super().__init__(stages=stages, weights={'walking': 2.0})
+        _positive(slowdown_distance=slowdown_distance, velocity_sigma=velocity_sigma)
+        if not math.isfinite(target_speed) or target_speed < 0:
+            raise ValueError("target_speed must be finite and nonnegative")
+        self.target_speed = target_speed
+        self.slowdown_distance = slowdown_distance
+        self.velocity_sigma = velocity_sigma
+
+    def __call__(self, ctx: RewardContext):
+        delta = ctx.tensor(TARGET_CHAIR_POSITION[:2]) - _p(ctx, 'base_link', chair=True)[:, :2]
+        distance = delta.norm(dim=-1)
+        direction = delta / distance[:, None].clamp_min(1e-06)
+        reference = direction * (self.target_speed * (distance / self.slowdown_distance).clamp(0, 1))[:, None]
+        return torch.exp(-0.5 * ((_v(ctx, 'pelvis')[:, :2] - reference).norm(dim=-1) / self.velocity_sigma).square())
 
 
-@reward_term(name='StayNearAnchorReward',stages=(1,2,4),weights={'walking':.15})
-def stay_near_anchor(ctx,max_xy_drift=.12):
-    current = _p(ctx,'pelvis')[:,:2]
-    baseline = _p(ctx,'pelvis',state=ctx.previous_state)[:,:2] if ctx.previous_state is not None else current
-    anchor = ctx.reference('anchor',current,baseline)
-    return (1-(current-anchor).norm(dim=-1)/max_xy_drift).clamp(0,1)
+class StayNearAnchorReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(1, 2, 4), max_xy_drift=0.12):
+        super().__init__(stages=stages, weights={'walking': 0.15})
+        _positive(max_xy_drift=max_xy_drift)
+        self.max_xy_drift = max_xy_drift
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        current = _p(ctx, 'pelvis')[:, :2]
+        baseline = _p(ctx, 'pelvis', state=ctx.previous_state)[:, :2] if ctx.previous_state is not None else current
+        anchor = ctx.reference('anchor', current, baseline)
+        return (1 - (current - anchor).norm(dim=-1) / self.max_xy_drift).clamp(0, 1)
 
 
-@reward_term(name='Stage2HandRetentionReward',stages=(2,3,4))
-def hand_retention(ctx,distance_scale=.05):
-    _positive(distance_scale=distance_scale)
-    distance = torch.maximum(_distance(ctx,'left'),_distance(ctx,'right'))
-    return torch.exp(-(distance/distance_scale).square())
+class Stage2HandRetentionReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3, 4), distance_scale=0.05):
+        super().__init__(stages=stages, weights={})
+        _positive(distance_scale=distance_scale)
+        self.distance_scale = distance_scale
+
+    def __call__(self, ctx: RewardContext):
+        distance = torch.maximum(_distance(ctx, 'left'), _distance(ctx, 'right'))
+        return torch.exp(-(distance / self.distance_scale).square())
 
 
-@reward_term(name='Stage1HandOrientationReward',stages=(1,))
-def bilateral_hand_orientation(ctx,error_scale=.05):
-    _positive(error_scale=error_scale)
-    return torch.exp(-torch.maximum(_orientation_error(ctx,'left'),_orientation_error(ctx,'right'))/error_scale)
+class Stage1HandOrientationReward(RewardTerm):
+    def __init__(self, *, stages=(1,), error_scale=0.05):
+        super().__init__(stages=stages, weights={})
+        _positive(error_scale=error_scale)
+        self.error_scale = error_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-torch.maximum(_orientation_error(ctx, 'left'), _orientation_error(ctx, 'right')) / self.error_scale)
 
 
-@reward_term(name='Stage3HandDriftPenalty',stages=(3,))
-def bilateral_hand_drift(ctx,safe_distance=.04,failure_distance=.10):
-    distance = torch.maximum(_distance(ctx,'left'),_distance(ctx,'right'))
-    return _smooth((distance-safe_distance)/(failure_distance-safe_distance))
+class Stage3HandDriftPenalty(RewardTerm):
+    def __init__(self, *, stages=(3,), safe_distance=0.04, failure_distance=0.1):
+        super().__init__(stages=stages, weights={})
+        _positive(failure_distance=failure_distance)
+        if not math.isfinite(safe_distance) or safe_distance < 0:
+            raise ValueError("safe_distance must be finite and nonnegative")
+        if failure_distance <= safe_distance:
+            raise ValueError("failure_distance must exceed safe_distance")
+        self.safe_distance = safe_distance
+        self.failure_distance = failure_distance
+
+    def __call__(self, ctx: RewardContext):
+        distance = torch.maximum(_distance(ctx, 'left'), _distance(ctx, 'right'))
+        return _smooth((distance - self.safe_distance) / (self.failure_distance - self.safe_distance))
 
 
-@reward_term(name='PullChairReward',stages=(3,),weights={'right_arm':.25,'left_arm':.25,'walking':1.25})
-def pull_chair(ctx,target_pull_speed=.35,vel_sigma=.12,brake_fraction=.20,progress_step_scale=.004,path_tolerance=.30,lateral_speed_scale=.15):
-    pos,vel = _p(ctx,'base_link',chair=True),_v(ctx,'base_link',chair=True)
-    target = ctx.tensor(TARGET_CHAIR_POSITION)
-    progress = ((INITIAL_CHAIR_POSITION[0]-pos[:,0])/1.).clamp(0,1)
-    signed = ((progress-ctx.previous('progress',progress))/progress_step_scale).clamp(-1,1)
-    desired = target_pull_speed*_smooth((1-progress)/brake_fraction)
-    pull_speed = -vel[:,0]
-    tracking = torch.exp(-(pull_speed-desired).square()/(2*vel_sigma**2))
-    continuity = _smooth(pull_speed.clamp_min(0)/desired.clamp_min(.05))
-    path = (1-(pos[:,1:]-target[1:]).norm(dim=-1)/path_tolerance).clamp(0,1)
-    lateral = (vel[:,1:].norm(dim=-1)/lateral_speed_scale).clamp(0,1)
-    moving = (.65*signed+.20*tracking+.15*continuity)*(.50+.50*path)-.20*(1-path)-.15*lateral
-    chair_stop = (1-vel.norm(dim=-1)/.20).clamp(0,1)
-    robot_stop = (1-_v(ctx,'pelvis')[:,:2].norm(dim=-1)/.20).clamp(0,1)
-    quality = (1-(pos-target).norm(dim=-1)/path_tolerance).clamp(0,1)
-    stopping = 2*quality*(.60*chair_stop+.40*robot_stop)-1
-    return torch.where(progress>=1,stopping,moving).clamp(-1,1)
+class PullChairReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(3,), target_pull_speed=0.35, vel_sigma=0.12, brake_fraction=0.2, progress_step_scale=0.004, path_tolerance=0.3, lateral_speed_scale=0.15):
+        super().__init__(stages=stages, weights={'right_arm': 0.25, 'left_arm': 0.25, 'walking': 1.25})
+        _positive(
+            target_pull_speed=target_pull_speed, vel_sigma=vel_sigma,
+            brake_fraction=brake_fraction, progress_step_scale=progress_step_scale,
+            path_tolerance=path_tolerance, lateral_speed_scale=lateral_speed_scale,
+        )
+        self.target_pull_speed = target_pull_speed
+        self.vel_sigma = vel_sigma
+        self.brake_fraction = brake_fraction
+        self.progress_step_scale = progress_step_scale
+        self.path_tolerance = path_tolerance
+        self.lateral_speed_scale = lateral_speed_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        pos, vel = (_p(ctx, 'base_link', chair=True), _v(ctx, 'base_link', chair=True))
+        target = ctx.tensor(TARGET_CHAIR_POSITION)
+        progress = ((INITIAL_CHAIR_POSITION[0] - pos[:, 0]) / 1.0).clamp(0, 1)
+        signed = ((progress - ctx.previous('progress', progress)) / self.progress_step_scale).clamp(-1, 1)
+        desired = self.target_pull_speed * _smooth((1 - progress) / self.brake_fraction)
+        pull_speed = -vel[:, 0]
+        tracking = torch.exp(-(pull_speed - desired).square() / (2 * self.vel_sigma ** 2))
+        continuity = _smooth(pull_speed.clamp_min(0) / desired.clamp_min(0.05))
+        path = (1 - (pos[:, 1:] - target[1:]).norm(dim=-1) / self.path_tolerance).clamp(0, 1)
+        lateral = (vel[:, 1:].norm(dim=-1) / self.lateral_speed_scale).clamp(0, 1)
+        moving = (0.65 * signed + 0.2 * tracking + 0.15 * continuity) * (0.5 + 0.5 * path) - 0.2 * (1 - path) - 0.15 * lateral
+        chair_stop = (1 - vel.norm(dim=-1) / 0.2).clamp(0, 1)
+        robot_stop = (1 - _v(ctx, 'pelvis')[:, :2].norm(dim=-1) / 0.2).clamp(0, 1)
+        quality = (1 - (pos - target).norm(dim=-1) / self.path_tolerance).clamp(0, 1)
+        stopping = 2 * quality * (0.6 * chair_stop + 0.4 * robot_stop) - 1
+        return torch.where(progress >= 1, stopping, moving).clamp(-1, 1)
 
 
-@reward_term(name='PulledChairStillnessReward',stages=(4,5),weights={
-    'waist':-.1,'right_arm':-.1,'left_arm':-.1,'right_fingers':-.1,'left_fingers':-.1,'walking':-.1})
-def pulled_chair_stillness(ctx):
-    position = ((_p(ctx,'base_link',chair=True)-ctx.tensor(TARGET_CHAIR_POSITION)).norm(dim=-1)/.40).clamp(0,1)
-    chair_motion = (_v(ctx,'base_link',chair=True).norm(dim=-1)/.20).clamp(0,1)
-    robot_motion = (_v(ctx,'pelvis')[:,:2].norm(dim=-1)/.20).clamp(0,1)
-    return torch.maximum(position,torch.maximum(chair_motion,robot_motion))
+class PulledChairStillnessReward(RewardTerm):
+    def __init__(self, *, stages=(4, 5)):
+        super().__init__(stages=stages, weights={'waist': -0.1, 'right_arm': -0.1, 'left_arm': -0.1, 'right_fingers': -0.1, 'left_fingers': -0.1, 'walking': -0.1})
+
+    def __call__(self, ctx: RewardContext):
+        position = ((_p(ctx, 'base_link', chair=True) - ctx.tensor(TARGET_CHAIR_POSITION)).norm(dim=-1) / 0.4).clamp(0, 1)
+        chair_motion = (_v(ctx, 'base_link', chair=True).norm(dim=-1) / 0.2).clamp(0, 1)
+        robot_motion = (_v(ctx, 'pelvis')[:, :2].norm(dim=-1) / 0.2).clamp(0, 1)
+        return torch.maximum(position, torch.maximum(chair_motion, robot_motion))
 
 
 def _release(ctx,sides,open_threshold=.15,goal_shaping_angle=.30,progress_scale=.04,velocity_scale=1.5):
@@ -260,9 +393,26 @@ def _release(ctx,sides,open_threshold=.15,goal_shaping_angle=.30,progress_scale=
     return (.55*progress+.25*motion+.20*goal).clamp(-1,1)
 
 
-@reward_term(name='ReleaseFingersReward',stages=(4,))
-def release_fingers(ctx,**params):
-    return _release(ctx,('left','right'),**params)
+class ReleaseFingersReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(4,), open_threshold=0.15, goal_shaping_angle=0.3, progress_scale=0.04, velocity_scale=1.5):
+        super().__init__(stages=stages, weights={})
+        _positive(goal_shaping_angle=goal_shaping_angle, progress_scale=progress_scale, velocity_scale=velocity_scale)
+        if not math.isfinite(open_threshold) or open_threshold < 0:
+            raise ValueError("open_threshold must be finite and nonnegative")
+        if goal_shaping_angle <= open_threshold:
+            raise ValueError("goal_shaping_angle must exceed open_threshold")
+        self.open_threshold = open_threshold
+        self.goal_shaping_angle = goal_shaping_angle
+        self.progress_scale = progress_scale
+        self.velocity_scale = velocity_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        return _release(
+            ctx, ('left', 'right'), open_threshold=self.open_threshold,
+            goal_shaping_angle=self.goal_shaping_angle,
+            progress_scale=self.progress_scale, velocity_scale=self.velocity_scale,
+        )
 
 
 def _arm_pose(ctx,side,sigma=.18):
@@ -271,54 +421,124 @@ def _arm_pose(ctx,side,sigma=.18):
     return torch.exp(-(error/sigma).square().mean(-1))
 
 
-@reward_term(name='LeftStage0ArmPoseReward',stages=(0,),weights={'left_arm':1.})
-def left_arm_pose(ctx,sigma=.18):
-    return _arm_pose(ctx,'left',sigma)
+class LeftStage0ArmPoseReward(RewardTerm):
+    def __init__(self, *, stages=(0,), sigma=0.18):
+        super().__init__(stages=stages, weights={'left_arm': 1.0})
+        _positive(sigma=sigma)
+        self.sigma = sigma
+
+    def __call__(self, ctx: RewardContext):
+        return _arm_pose(ctx, 'left', self.sigma)
 
 
-@reward_term(name='RightStage0ArmPoseReward',stages=(0,),weights={'right_arm':1.})
-def right_arm_pose(ctx,sigma=.18):
-    return _arm_pose(ctx,'right',sigma)
+class RightStage0ArmPoseReward(RewardTerm):
+    def __init__(self, *, stages=(0,), sigma=0.18):
+        super().__init__(stages=stages, weights={'right_arm': 1.0})
+        _positive(sigma=sigma)
+        self.sigma = sigma
+
+    def __call__(self, ctx: RewardContext):
+        return _arm_pose(ctx, 'right', self.sigma)
 
 
-@reward_term(name='LeftHandDistanceReward',stages=(1,2,3,4),weights={'left_arm':1.2})
-def reach_left_hand(ctx,distance_scale=.20):
-    return torch.exp(-_distance(ctx,'left')/distance_scale)
+class LeftHandDistanceReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), distance_scale=0.2):
+        super().__init__(stages=stages, weights={'left_arm': 1.2})
+        _positive(distance_scale=distance_scale)
+        self.distance_scale = distance_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-_distance(ctx, 'left') / self.distance_scale)
 
 
-@reward_term(name='RightHandDistanceReward',stages=(1,2,3,4),weights={'right_arm':1.2})
-def reach_right_hand(ctx,distance_scale=.20):
-    return torch.exp(-_distance(ctx,'right')/distance_scale)
+class RightHandDistanceReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), distance_scale=0.2):
+        super().__init__(stages=stages, weights={'right_arm': 1.2})
+        _positive(distance_scale=distance_scale)
+        self.distance_scale = distance_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-_distance(ctx, 'right') / self.distance_scale)
 
 
-@reward_term(name='LeftHandOrientationReward',stages=(1,2,3,4),weights={'left_arm':.8})
-def left_hand_orientation(ctx,error_scale=.05):
-    return torch.exp(-_orientation_error(ctx,'left')/error_scale)
+class LeftHandOrientationReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), error_scale=0.05):
+        super().__init__(stages=stages, weights={'left_arm': 0.8})
+        _positive(error_scale=error_scale)
+        self.error_scale = error_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-_orientation_error(ctx, 'left') / self.error_scale)
 
 
-@reward_term(name='RightHandOrientationReward',stages=(1,2,3,4),weights={'right_arm':.8})
-def right_hand_orientation(ctx,error_scale=.05):
-    return torch.exp(-_orientation_error(ctx,'right')/error_scale)
+class RightHandOrientationReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), error_scale=0.05):
+        super().__init__(stages=stages, weights={'right_arm': 0.8})
+        _positive(error_scale=error_scale)
+        self.error_scale = error_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-_orientation_error(ctx, 'right') / self.error_scale)
 
 
-@reward_term(name='LeftArmVelocityPenalty',stages=(1,2,3),weights={'left_arm':-.1})
-def left_arm_velocity(ctx,speed_limit=1.5,full_penalty_speed=3.):
-    return _speed_penalty(ctx,_ARM_TARGETS['left'],speed_limit,full_penalty_speed)
+class LeftArmVelocityPenalty(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3), speed_limit=1.5, full_penalty_speed=3.0):
+        super().__init__(stages=stages, weights={'left_arm': -0.1})
+        _positive(full_penalty_speed=full_penalty_speed)
+        if not math.isfinite(speed_limit) or speed_limit < 0:
+            raise ValueError("speed_limit must be finite and nonnegative")
+        if full_penalty_speed <= speed_limit:
+            raise ValueError("full_penalty_speed must exceed speed_limit")
+        self.speed_limit = speed_limit
+        self.full_penalty_speed = full_penalty_speed
+
+    def __call__(self, ctx: RewardContext):
+        return _speed_penalty(ctx, _ARM_TARGETS['left'], self.speed_limit, self.full_penalty_speed)
 
 
-@reward_term(name='RightArmVelocityPenalty',stages=(1,2,3),weights={'right_arm':-.1})
-def right_arm_velocity(ctx,speed_limit=1.5,full_penalty_speed=3.):
-    return _speed_penalty(ctx,_ARM_TARGETS['right'],speed_limit,full_penalty_speed)
+class RightArmVelocityPenalty(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3), speed_limit=1.5, full_penalty_speed=3.0):
+        super().__init__(stages=stages, weights={'right_arm': -0.1})
+        _positive(full_penalty_speed=full_penalty_speed)
+        if not math.isfinite(speed_limit) or speed_limit < 0:
+            raise ValueError("speed_limit must be finite and nonnegative")
+        if full_penalty_speed <= speed_limit:
+            raise ValueError("full_penalty_speed must exceed speed_limit")
+        self.speed_limit = speed_limit
+        self.full_penalty_speed = full_penalty_speed
+
+    def __call__(self, ctx: RewardContext):
+        return _speed_penalty(ctx, _ARM_TARGETS['right'], self.speed_limit, self.full_penalty_speed)
 
 
-@reward_term(name='LeftStage3HandDriftPenalty',stages=(3,),weights={'left_arm':-.1})
-def left_hand_drift(ctx,safe_distance=.04,failure_distance=.10):
-    return _smooth((_distance(ctx,'left')-safe_distance)/(failure_distance-safe_distance))
+class LeftStage3HandDriftPenalty(RewardTerm):
+    def __init__(self, *, stages=(3,), safe_distance=0.04, failure_distance=0.1):
+        super().__init__(stages=stages, weights={'left_arm': -0.1})
+        _positive(failure_distance=failure_distance)
+        if not math.isfinite(safe_distance) or safe_distance < 0:
+            raise ValueError("safe_distance must be finite and nonnegative")
+        if failure_distance <= safe_distance:
+            raise ValueError("failure_distance must exceed safe_distance")
+        self.safe_distance = safe_distance
+        self.failure_distance = failure_distance
+
+    def __call__(self, ctx: RewardContext):
+        return _smooth((_distance(ctx, 'left') - self.safe_distance) / (self.failure_distance - self.safe_distance))
 
 
-@reward_term(name='RightStage3HandDriftPenalty',stages=(3,),weights={'right_arm':-.1})
-def right_hand_drift(ctx,safe_distance=.04,failure_distance=.10):
-    return _smooth((_distance(ctx,'right')-safe_distance)/(failure_distance-safe_distance))
+class RightStage3HandDriftPenalty(RewardTerm):
+    def __init__(self, *, stages=(3,), safe_distance=0.04, failure_distance=0.1):
+        super().__init__(stages=stages, weights={'right_arm': -0.1})
+        _positive(failure_distance=failure_distance)
+        if not math.isfinite(safe_distance) or safe_distance < 0:
+            raise ValueError("safe_distance must be finite and nonnegative")
+        if failure_distance <= safe_distance:
+            raise ValueError("failure_distance must exceed safe_distance")
+        self.safe_distance = safe_distance
+        self.failure_distance = failure_distance
+
+    def __call__(self, ctx: RewardContext):
+        return _smooth((_distance(ctx, 'right') - self.safe_distance) / (self.failure_distance - self.safe_distance))
 
 
 def _open(ctx,side):
@@ -327,41 +547,90 @@ def _open(ctx,side):
     return .8*torch.exp(-q.abs().mean(-1)/.35)+.2*torch.exp(-dq.abs().mean(-1))
 
 
-@reward_term(name='LeftOpenFingersReward',stages=(0,1),weights={'left_fingers':.5})
-def open_left_fingers(ctx):
-    return _open(ctx,'left')
+class LeftOpenFingersReward(RewardTerm):
+    def __init__(self, *, stages=(0, 1)):
+        super().__init__(stages=stages, weights={'left_fingers': 0.5})
+
+    def __call__(self, ctx: RewardContext):
+        return _open(ctx, 'left')
 
 
-@reward_term(name='RightOpenFingersReward',stages=(0,1),weights={'right_fingers':.5})
-def open_right_fingers(ctx):
-    return _open(ctx,'right')
+class RightOpenFingersReward(RewardTerm):
+    def __init__(self, *, stages=(0, 1)):
+        super().__init__(stages=stages, weights={'right_fingers': 0.5})
+
+    def __call__(self, ctx: RewardContext):
+        return _open(ctx, 'right')
 
 
 def _stage2_fingers(ctx,side,error_scale=.25):
-    _positive(error_scale=error_scale)
     targets = {k:v for k,v in STAGE2_FINGER_JOINT_TARGETS.items() if k.startswith(side+'_')}
     error = (_joints(ctx,targets)-ctx.tensor(targets.values())).abs().mean(-1)
     return torch.exp(-error/error_scale)
 
 
-@reward_term(name='LeftStage2FingerJointPositionReward',stages=(2,3),weights={'left_fingers':1.})
-def grasp_left(ctx,error_scale=.25):
-    return _stage2_fingers(ctx,'left',error_scale)
+class LeftStage2FingerJointPositionReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3), error_scale=0.25):
+        super().__init__(stages=stages, weights={'left_fingers': 1.0})
+        _positive(error_scale=error_scale)
+        self.error_scale = error_scale
+
+    def __call__(self, ctx: RewardContext):
+        return _stage2_fingers(ctx, 'left', self.error_scale)
 
 
-@reward_term(name='RightStage2FingerJointPositionReward',stages=(2,3),weights={'right_fingers':1.})
-def grasp_right(ctx,error_scale=.25):
-    return _stage2_fingers(ctx,'right',error_scale)
+class RightStage2FingerJointPositionReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3), error_scale=0.25):
+        super().__init__(stages=stages, weights={'right_fingers': 1.0})
+        _positive(error_scale=error_scale)
+        self.error_scale = error_scale
+
+    def __call__(self, ctx: RewardContext):
+        return _stage2_fingers(ctx, 'right', self.error_scale)
 
 
-@reward_term(name='LeftReleaseFingersReward',stages=(4,),weights={'left_fingers':1.})
-def release_left_fingers(ctx,**params):
-    return _release(ctx,('left',),**params)
+class LeftReleaseFingersReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(4,), open_threshold=0.15, goal_shaping_angle=0.3, progress_scale=0.04, velocity_scale=1.5):
+        super().__init__(stages=stages, weights={'left_fingers': 1.0})
+        _positive(goal_shaping_angle=goal_shaping_angle, progress_scale=progress_scale, velocity_scale=velocity_scale)
+        if not math.isfinite(open_threshold) or open_threshold < 0:
+            raise ValueError("open_threshold must be finite and nonnegative")
+        if goal_shaping_angle <= open_threshold:
+            raise ValueError("goal_shaping_angle must exceed open_threshold")
+        self.open_threshold = open_threshold
+        self.goal_shaping_angle = goal_shaping_angle
+        self.progress_scale = progress_scale
+        self.velocity_scale = velocity_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        return _release(
+            ctx, ('left',), open_threshold=self.open_threshold,
+            goal_shaping_angle=self.goal_shaping_angle,
+            progress_scale=self.progress_scale, velocity_scale=self.velocity_scale,
+        )
 
 
-@reward_term(name='RightReleaseFingersReward',stages=(4,),weights={'right_fingers':1.})
-def release_right_fingers(ctx,**params):
-    return _release(ctx,('right',),**params)
+class RightReleaseFingersReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(4,), open_threshold=0.15, goal_shaping_angle=0.3, progress_scale=0.04, velocity_scale=1.5):
+        super().__init__(stages=stages, weights={'right_fingers': 1.0})
+        _positive(goal_shaping_angle=goal_shaping_angle, progress_scale=progress_scale, velocity_scale=velocity_scale)
+        if not math.isfinite(open_threshold) or open_threshold < 0:
+            raise ValueError("open_threshold must be finite and nonnegative")
+        if goal_shaping_angle <= open_threshold:
+            raise ValueError("goal_shaping_angle must exceed open_threshold")
+        self.open_threshold = open_threshold
+        self.goal_shaping_angle = goal_shaping_angle
+        self.progress_scale = progress_scale
+        self.velocity_scale = velocity_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        return _release(
+            ctx, ('right',), open_threshold=self.open_threshold,
+            goal_shaping_angle=self.goal_shaping_angle,
+            progress_scale=self.progress_scale, velocity_scale=self.velocity_scale,
+        )
 
 
 def _chair_still(ctx):
@@ -373,19 +642,28 @@ def _chair_still(ctx):
     return .7*lin+.3*ang
 
 
-@reward_term(name='KeepChairStillPenaltyWalk',stages=(0,),weights={'walking':-1.})
-def keep_chair_still_walk(ctx):
-    return _chair_still(ctx)
+class KeepChairStillPenaltyWalk(RewardTerm):
+    def __init__(self, *, stages=(0,)):
+        super().__init__(stages=stages, weights={'walking': -1.0})
+
+    def __call__(self, ctx: RewardContext):
+        return _chair_still(ctx)
 
 
-@reward_term(name='KeepChairStillPenaltyArms',stages=(1,),weights={'left_arm':-1.,'right_arm':-1.})
-def keep_chair_still_arms(ctx):
-    return _chair_still(ctx)
+class KeepChairStillPenaltyArms(RewardTerm):
+    def __init__(self, *, stages=(1,)):
+        super().__init__(stages=stages, weights={'left_arm': -1.0, 'right_arm': -1.0})
+
+    def __call__(self, ctx: RewardContext):
+        return _chair_still(ctx)
 
 
-@reward_term(name='MultiPolicyStageCompletionReward')
-def success_bonus(ctx):
-    return ctx.checks.get('success',ctx.zeros()).to(ctx.state.robot.joints.position.dtype)
+class MultiPolicyStageCompletionReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.checks.get('success', ctx.zeros()).to(ctx.state.robot.joints.position.dtype)
 
 
 # Local PolicyDeltaAction from the original separate-policy wrapper.
@@ -398,162 +676,269 @@ def _local_delta(ctx,group,scale):
     return ((ctx.actions[:,ids]-ctx.previous_actions[:,ids]).abs().mean(-1)/scale).clamp(0,1)
 
 
-@reward_term(name='PolicyDeltaAction_waist',weights={'waist':-.2})
-def waist_action_delta(ctx,scale=.25):
-    return _local_delta(ctx,'waist',scale)
+class PolicyDeltaAction_waist(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.25):
+        super().__init__(stages=stages, weights={'waist': -0.2})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'waist', self.scale)
 
 
-@reward_term(name='PolicyDeltaAction_right_arm',weights={'right_arm':-.02})
-def right_arm_action_delta(ctx,scale=.35):
-    return _local_delta(ctx,'right_arm',scale)
+class PolicyDeltaAction_right_arm(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.35):
+        super().__init__(stages=stages, weights={'right_arm': -0.02})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'right_arm', self.scale)
 
 
-@reward_term(name='PolicyDeltaAction_left_arm',weights={'left_arm':-.02})
-def left_arm_action_delta(ctx,scale=.35):
-    return _local_delta(ctx,'left_arm',scale)
+class PolicyDeltaAction_left_arm(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.35):
+        super().__init__(stages=stages, weights={'left_arm': -0.02})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'left_arm', self.scale)
 
 
-@reward_term(name='PolicyDeltaAction_right_fingers',weights={'right_fingers':-.01})
-def right_finger_action_delta(ctx,scale=.35):
-    return _local_delta(ctx,'right_fingers',scale)
+class PolicyDeltaAction_right_fingers(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.35):
+        super().__init__(stages=stages, weights={'right_fingers': -0.01})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'right_fingers', self.scale)
 
 
-@reward_term(name='PolicyDeltaAction_left_fingers',weights={'left_fingers':-.01})
-def left_finger_action_delta(ctx,scale=.35):
-    return _local_delta(ctx,'left_fingers',scale)
+class PolicyDeltaAction_left_fingers(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.35):
+        super().__init__(stages=stages, weights={'left_fingers': -0.01})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'left_fingers', self.scale)
 
 
-@reward_term(name='PolicyDeltaAction_walking',weights={'walking':-.1})
-def walking_action_delta(ctx,scale=.15):
-    return _local_delta(ctx,'walking',scale)
+class PolicyDeltaAction_walking(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.15):
+        super().__init__(stages=stages, weights={'walking': -0.1})
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        return _local_delta(ctx, 'walking', self.scale)
 
 
 # Optional terms from the attachment: no default weights in the separate task.
-@reward_term(name='DeltaActionRateCfg',joint_targets=True)
-def action_smoothness(ctx,scale=.35):
-    names = tuple(n for n in UPPER_JOINT_NAMES if '_hand_' not in n)
-    if 'joint_targets' in ctx.checks:
-        ids = ctx.indices(ctx.state.robot.joints.names,names)
-        delta = ctx.checks['joint_targets'][:,ids]-ctx.checks['previous_joint_targets'][:,ids]
-        return (delta.abs().mean(-1)/scale).clamp(0,1)
-    ids = ctx.indices(UPPER_JOINT_NAMES+('vx','vy','yaw_rate'),names)
-    return ((ctx.actions[:,ids]-ctx.previous_actions[:,ids]).abs().mean(-1)/scale).clamp(0,1)
+class DeltaActionRateCfg(RewardTerm):
+    def __init__(self, *, stages=None, scale=0.35):
+        super().__init__(stages=stages, weights={}, joint_targets=True)
+        _positive(scale=scale)
+        self.scale = scale
+
+    def __call__(self, ctx: RewardContext):
+        names = tuple((n for n in UPPER_JOINT_NAMES if '_hand_' not in n))
+        if 'joint_targets' in ctx.checks:
+            ids = ctx.indices(ctx.state.robot.joints.names, names)
+            delta = ctx.checks['joint_targets'][:, ids] - ctx.checks['previous_joint_targets'][:, ids]
+            return (delta.abs().mean(-1) / self.scale).clamp(0, 1)
+        ids = ctx.indices(UPPER_JOINT_NAMES + ('vx', 'vy', 'yaw_rate'), names)
+        return ((ctx.actions[:, ids] - ctx.previous_actions[:, ids]).abs().mean(-1) / self.scale).clamp(0, 1)
 
 
-@reward_term(name='DoFVelocityAccelerationCfg')
-def dof_velocity_acceleration(ctx,vel_scale=6.,acc_scale=8.):
-    names = tuple(n for n in ctx.state.robot.joints.names if not any(t in n for t in ('hip','knee','ankle','hand')))
-    velocity = _joints(ctx,names,velocity=True)
-    previous = (_joints(ctx,names,velocity=True,state=ctx.previous_state) if ctx.previous_state is not None
-                else ctx.previous('velocity',velocity))
-    return .7*(velocity.abs().mean(-1)/vel_scale).clamp(0,1)+.3*((velocity-previous).abs().mean(-1)/acc_scale).clamp(0,1)
+class DoFVelocityAccelerationCfg(StatefulRewardTerm):
+    def __init__(self, *, stages=None, vel_scale=6.0, acc_scale=8.0):
+        super().__init__(stages=stages, weights={})
+        _positive(vel_scale=vel_scale, acc_scale=acc_scale)
+        self.vel_scale = vel_scale
+        self.acc_scale = acc_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        names = tuple((n for n in ctx.state.robot.joints.names if not any((t in n for t in ('hip', 'knee', 'ankle', 'hand')))))
+        velocity = _joints(ctx, names, velocity=True)
+        previous = _joints(ctx, names, velocity=True, state=ctx.previous_state) if ctx.previous_state is not None else ctx.previous('velocity', velocity)
+        return 0.7 * (velocity.abs().mean(-1) / self.vel_scale).clamp(0, 1) + 0.3 * ((velocity - previous).abs().mean(-1) / self.acc_scale).clamp(0, 1)
 
 
-@reward_term(name='LocomotionCommandPenalty',stages=(0,1,2,3,4,5))
-def locomotion_command_penalty(ctx,stop_radius=.45):
-    command,previous = ctx.actions[:,-3:],ctx.previous_actions[:,-3:]
-    smooth = ((command-previous).abs()/ctx.tensor((.08,.06,.15))).clamp(0,1).mean(-1)
-    stop = (command.abs()/ctx.tensor((.50,.30,.80))).clamp(0,1).mean(-1)
-    chair = _p(ctx,'base_link',chair=True)
-    final = chair[:,:2]+CHAIR_FINAL_DISTANCE*_chair_back(_q(ctx,'base_link',chair=True))
-    near = (_p(ctx,'pelvis')[:,:2]-final).norm(dim=-1)<stop_radius
-    pulled = (chair-ctx.tensor(TARGET_CHAIR_POSITION)).norm(dim=-1)<.20
-    stage = ctx.state.stage
-    gate = (stage==1)|(stage==2)|(stage==4)|(stage==5)|((stage==0)&near)|((stage==3)&pulled)
-    return torch.where(gate,.25*smooth+.75*stop,smooth).clamp(0,1)
+class LocomotionCommandPenalty(RewardTerm):
+    def __init__(self, *, stages=(0, 1, 2, 3, 4, 5), stop_radius=0.45):
+        super().__init__(stages=stages, weights={})
+        _positive(stop_radius=stop_radius)
+        self.stop_radius = stop_radius
+
+    def __call__(self, ctx: RewardContext):
+        command, previous = (ctx.actions[:, -3:], ctx.previous_actions[:, -3:])
+        smooth = ((command - previous).abs() / ctx.tensor((0.08, 0.06, 0.15))).clamp(0, 1).mean(-1)
+        stop = (command.abs() / ctx.tensor((0.5, 0.3, 0.8))).clamp(0, 1).mean(-1)
+        chair = _p(ctx, 'base_link', chair=True)
+        final = chair[:, :2] + CHAIR_FINAL_DISTANCE * _chair_back(_q(ctx, 'base_link', chair=True))
+        near = (_p(ctx, 'pelvis')[:, :2] - final).norm(dim=-1) < self.stop_radius
+        pulled = (chair - ctx.tensor(TARGET_CHAIR_POSITION)).norm(dim=-1) < 0.2
+        stage = ctx.state.stage
+        gate = (stage == 1) | (stage == 2) | (stage == 4) | (stage == 5) | (stage == 0) & near | (stage == 3) & pulled
+        return torch.where(gate, 0.25 * smooth + 0.75 * stop, smooth).clamp(0, 1)
 
 
-@reward_term(name='UpperBodyCenterOfMassPenalty')
-def upper_body_com_penalty(ctx):
-    normalized = torch.relu(_com_error(ctx).norm(dim=-1)-.05)/.10
-    return torch.nan_to_num(normalized.square()/(1+normalized.square()),nan=1.,posinf=1.)
+class UpperBodyCenterOfMassPenalty(CenteredUpperBodyCOMReward):
+    def __init__(self, *, stages=None, root_link='torso_link', reference_link='pelvis'):
+        super().__init__(stages=stages, root_link=root_link, reference_link=reference_link)
+        self.weights = {}
+
+    def __call__(self, ctx: RewardContext):
+        normalized = torch.relu(self.com_error(ctx).norm(dim=-1) - 0.05) / 0.1
+        return torch.nan_to_num(normalized.square() / (1 + normalized.square()), nan=1.0, posinf=1.0)
 
 
-@reward_term(name='Stage0ArmPos',stages=(0,))
-def bilateral_stage0_pose(ctx,arm_sigma=.18,finger_sigma=.25):
-    arms = {n:0. for n in UPPER_JOINT_NAMES if n.startswith('waist_')}
-    arms.update(_ARM_TARGETS['left']); arms.update(_ARM_TARGETS['right'])
-    arm_score = torch.exp(-((_joints(ctx,arms)-ctx.tensor(arms.values()))/arm_sigma).square().mean(-1))
-    fingers = [n for n in ctx.state.robot.joints.names if '_hand_' in n]
-    finger_score = torch.exp(-(_joints(ctx,fingers)/finger_sigma).square().mean(-1))
-    return .90*arm_score+.10*finger_score
+class Stage0ArmPos(RewardTerm):
+    def __init__(self, *, stages=(0,), arm_sigma=0.18, finger_sigma=0.25):
+        super().__init__(stages=stages, weights={})
+        _positive(arm_sigma=arm_sigma, finger_sigma=finger_sigma)
+        self.arm_sigma = arm_sigma
+        self.finger_sigma = finger_sigma
+
+    def __call__(self, ctx: RewardContext):
+        arms = {n: 0.0 for n in UPPER_JOINT_NAMES if n.startswith('waist_')}
+        arms.update(_ARM_TARGETS['left'])
+        arms.update(_ARM_TARGETS['right'])
+        arm_score = torch.exp(-((_joints(ctx, arms) - ctx.tensor(arms.values())) / self.arm_sigma).square().mean(-1))
+        fingers = [n for n in ctx.state.robot.joints.names if '_hand_' in n]
+        finger_score = torch.exp(-(_joints(ctx, fingers) / self.finger_sigma).square().mean(-1))
+        return 0.9 * arm_score + 0.1 * finger_score
 
 
-@reward_term(name='Stage0ReferenceVelocityReward',stages=(0,))
-def stage0_reference_velocity(ctx,**params):
-    return approach_chair(ctx,**params)
+class Stage0ReferenceVelocityReward(ApproachAndStandReward):
+    def __init__(self, *, stages=(0,), target_speed=0.5, slowdown_distance=0.1, velocity_sigma=0.25, progress_weight=0.5):
+        super().__init__(
+            stages=stages, target_speed=target_speed, slowdown_distance=slowdown_distance,
+            velocity_sigma=velocity_sigma, progress_weight=progress_weight,
+        )
+        self.weights = {}
+
+    def __call__(self, ctx: RewardContext):
+        return super().__call__(ctx)
 
 
-@reward_term(name='FaceChairReward',stages=(0,))
-def stage0_face_chair(ctx):
-    return face_chair(ctx)
+class FaceChairReward(FaceChairAllStagesReward):
+    def __init__(self, *, stages=(0,), zero_reward_angle_degrees=20.0):
+        super().__init__(stages=stages, zero_reward_angle_degrees=zero_reward_angle_degrees)
+        self.weights = {}
+
+    def __call__(self, ctx: RewardContext):
+        return super().__call__(ctx)
 
 
-@reward_term(name='Stage1JointVelocityPenalty',stages=(1,2,3,4))
-def upper_body_velocity(ctx,speed_limit=1.5,full_penalty_speed=3.):
-    names = [n for n in ctx.state.robot.joints.names if not any(t in n for t in ('hip','knee','ankle','hand'))]
-    return _speed_penalty(ctx,names,speed_limit,full_penalty_speed)
+class Stage1JointVelocityPenalty(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), speed_limit=1.5, full_penalty_speed=3.0):
+        super().__init__(stages=stages, weights={})
+        _positive(full_penalty_speed=full_penalty_speed)
+        if not math.isfinite(speed_limit) or speed_limit < 0:
+            raise ValueError("speed_limit must be finite and nonnegative")
+        if full_penalty_speed <= speed_limit:
+            raise ValueError("full_penalty_speed must exceed speed_limit")
+        self.speed_limit = speed_limit
+        self.full_penalty_speed = full_penalty_speed
+
+    def __call__(self, ctx: RewardContext):
+        names = [n for n in ctx.state.robot.joints.names if not any((t in n for t in ('hip', 'knee', 'ankle', 'hand')))]
+        return _speed_penalty(ctx, names, self.speed_limit, self.full_penalty_speed)
 
 
-@reward_term(name='Stage1HandDistanceReward',stages=(1,))
-def bilateral_hand_distance(ctx,distance_scale=.2):
-    _positive(distance_scale=distance_scale)
-    return torch.exp(-torch.maximum(_distance(ctx,'left'),_distance(ctx,'right'))/distance_scale)
+class Stage1HandDistanceReward(RewardTerm):
+    def __init__(self, *, stages=(1,), distance_scale=0.2):
+        super().__init__(stages=stages, weights={})
+        _positive(distance_scale=distance_scale)
+        self.distance_scale = distance_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-torch.maximum(_distance(ctx, 'left'), _distance(ctx, 'right')) / self.distance_scale)
 
 
-@reward_term(name='OpenGraspReward',stages=(0,1))
-def open_grasp(ctx,pos_scale=.7,vel_scale=2.):
-    names = [n for n in ctx.state.robot.joints.names if any(t in n for t in ('thumb','index','middle'))]
-    pos,vel = _joints(ctx,names),_joints(ctx,names,velocity=True)
-    return .75*(1-pos.abs().mean(-1)/pos_scale).clamp(0,1)+.25*(1-vel.abs().mean(-1)/vel_scale).clamp(0,1)
+class OpenGraspReward(RewardTerm):
+    def __init__(self, *, stages=(0, 1), pos_scale=0.7, vel_scale=2.0):
+        super().__init__(stages=stages, weights={})
+        _positive(pos_scale=pos_scale, vel_scale=vel_scale)
+        self.pos_scale = pos_scale
+        self.vel_scale = vel_scale
+
+    def __call__(self, ctx: RewardContext):
+        names = [n for n in ctx.state.robot.joints.names if any((t in n for t in ('thumb', 'index', 'middle')))]
+        pos, vel = (_joints(ctx, names), _joints(ctx, names, velocity=True))
+        return 0.75 * (1 - pos.abs().mean(-1) / self.pos_scale).clamp(0, 1) + 0.25 * (1 - vel.abs().mean(-1) / self.vel_scale).clamp(0, 1)
 
 
-@reward_term(name='Stage2UpperBodyPoseRetentionReward',stages=(2,))
-def upper_body_pose_retention(ctx,position_scale=.15):
-    _positive(position_scale=position_scale)
-    names = tuple(_ARM_TARGETS['left'])+tuple(_ARM_TARGETS['right'])
-    current = _joints(ctx,names)
-    baseline = _joints(ctx,names,state=ctx.previous_state) if ctx.previous_state is not None else current
-    reference = ctx.reference('pose',current,baseline)
-    score = torch.exp(-((current-reference).abs()/position_scale).square())
-    return .75*score.amin(-1)+.25*score.mean(-1)
+class Stage2UpperBodyPoseRetentionReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(2,), position_scale=0.15):
+        super().__init__(stages=stages, weights={})
+        _positive(position_scale=position_scale)
+        self.position_scale = position_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        names = tuple(_ARM_TARGETS['left']) + tuple(_ARM_TARGETS['right'])
+        current = _joints(ctx, names)
+        baseline = _joints(ctx, names, state=ctx.previous_state) if ctx.previous_state is not None else current
+        reference = ctx.reference('pose', current, baseline)
+        score = torch.exp(-((current - reference).abs() / self.position_scale).square())
+        return 0.75 * score.amin(-1) + 0.25 * score.mean(-1)
 
 
-@reward_term(name='HandTargetStillnessReward',stages=(1,))
-def hand_target_stillness(ctx,target_distance=.05,release_distance=.12,calm_speed=.10,progress_scale=.01):
-    distance = torch.maximum(_distance(ctx,'left'),_distance(ctx,'right'))
-    speed = torch.maximum(_v(ctx,'left_endeffector').norm(dim=-1),_v(ctx,'endeffector').norm(dim=-1))
-    progress = ((ctx.previous('distance',distance)-distance)/progress_scale).clamp(-1,1)
-    # Store booleans as floating history so row resets use the same NaN sentinel.
-    reached = ctx.previous('reached',(distance<=target_distance).to(distance.dtype))
-    reached = (reached>0)|(distance<=target_distance)
-    if ctx.memory is not None:
-        ctx.memory.values[(ctx.term_name,'reached')].copy_(reached.to(distance.dtype))
-    hold = _smooth((release_distance-distance)/(release_distance-target_distance))
-    calm = (1-speed/calm_speed).clamp(0,1)
-    leave = -((distance-target_distance)/(release_distance-target_distance)).clamp(0,1)
-    return torch.where(reached,torch.where(distance<=release_distance,(hold*calm).clamp_min(0).sqrt(),leave),.35*progress).clamp(-1,1)
+class HandTargetStillnessReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(1,), target_distance=0.05, release_distance=0.12, calm_speed=0.1, progress_scale=0.01):
+        super().__init__(stages=stages, weights={})
+        _positive(target_distance=target_distance, release_distance=release_distance, calm_speed=calm_speed, progress_scale=progress_scale)
+        if release_distance <= target_distance:
+            raise ValueError("release_distance must exceed target_distance")
+        self.target_distance = target_distance
+        self.release_distance = release_distance
+        self.calm_speed = calm_speed
+        self.progress_scale = progress_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        distance = torch.maximum(_distance(ctx, 'left'), _distance(ctx, 'right'))
+        speed = torch.maximum(_v(ctx, 'left_endeffector').norm(dim=-1), _v(ctx, 'endeffector').norm(dim=-1))
+        progress = ((ctx.previous('distance', distance) - distance) / self.progress_scale).clamp(-1, 1)
+        reached = ctx.previous('reached', (distance <= self.target_distance).to(distance.dtype))
+        reached = (reached > 0) | (distance <= self.target_distance)
+        if ctx.memory is not None:
+            ctx.memory.values[ctx.term_name, 'reached'].copy_(reached.to(distance.dtype))
+        hold = _smooth((self.release_distance - distance) / (self.release_distance - self.target_distance))
+        calm = (1 - speed / self.calm_speed).clamp(0, 1)
+        leave = -((distance - self.target_distance) / (self.release_distance - self.target_distance)).clamp(0, 1)
+        return torch.where(reached, torch.where(distance <= self.release_distance, (hold * calm).clamp_min(0).sqrt(), leave), 0.35 * progress).clamp(-1, 1)
 
 
-@reward_term(name='PreciseHandTargetReward',stages=(1,2))
-def precise_hand_target(ctx):
-    distances = torch.stack((_distance(ctx,'left'),_distance(ctx,'right')),dim=-1)
-    proximity = 1/(1+(distances/.02).pow(4))
-    distance = distances.amax(-1)
-    position = .40*(.10*proximity.mean(-1)+.90*proximity.amin(-1))+.60*_smooth((.05-distance)/(.05-.02))
-    errors = torch.maximum(_orientation_error(ctx,'left'),_orientation_error(ctx,'right'))
-    orientation = _smooth((.05-errors)/(.05-.02))
-    speed = torch.maximum((_v(ctx,'left_endeffector')-_v(ctx,'target_hand_left',chair=True)).norm(dim=-1),
-                          (_v(ctx,'endeffector')-_v(ctx,'target_hand_right',chair=True)).norm(dim=-1))
-    stillness = _smooth((.30-speed)/(.30-.10))
-    offsets = torch.stack((_p(ctx,'left_endeffector')-_p(ctx,'target_hand_left',chair=True),
-                           _p(ctx,'endeffector')-_p(ctx,'target_hand_right',chair=True)),dim=1)
-    z = offsets[:,:,2]
-    below = _smooth((z+.04)/.02)
-    above = torch.exp(-((z-.02).clamp_min(0)/.04).square())
-    xy = 1/(1+offsets[:,:,:2].square().sum(-1)/.10**2)
-    height = .5*(below*above*xy).amin(-1)*(ctx.state.stage==1)
-    return position*(.10+.90*orientation)*(.20+.80*stillness)*(distance<=.05)*(1+height)
+class PreciseHandTargetReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2)):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        distances = torch.stack((_distance(ctx, 'left'), _distance(ctx, 'right')), dim=-1)
+        proximity = 1 / (1 + (distances / 0.02).pow(4))
+        distance = distances.amax(-1)
+        position = 0.4 * (0.1 * proximity.mean(-1) + 0.9 * proximity.amin(-1)) + 0.6 * _smooth((0.05 - distance) / (0.05 - 0.02))
+        errors = torch.maximum(_orientation_error(ctx, 'left'), _orientation_error(ctx, 'right'))
+        orientation = _smooth((0.05 - errors) / (0.05 - 0.02))
+        speed = torch.maximum(
+            (_v(ctx, 'left_endeffector') - _v(ctx, 'target_hand_left', chair=True)).norm(dim=-1),
+            (_v(ctx, 'endeffector') - _v(ctx, 'target_hand_right', chair=True)).norm(dim=-1),
+        )
+        stillness = _smooth((0.3 - speed) / (0.3 - 0.1))
+        offsets = torch.stack((_p(ctx, 'left_endeffector') - _p(ctx, 'target_hand_left', chair=True), _p(ctx, 'endeffector') - _p(ctx, 'target_hand_right', chair=True)), dim=1)
+        z = offsets[:, :, 2]
+        below = _smooth((z + 0.04) / 0.02)
+        above = torch.exp(-((z - 0.02).clamp_min(0) / 0.04).square())
+        xy = 1 / (1 + offsets[:, :, :2].square().sum(-1) / 0.1 ** 2)
+        height = 0.5 * (below * above * xy).amin(-1) * (ctx.state.stage == 1)
+        return position * (0.1 + 0.9 * orientation) * (0.2 + 0.8 * stillness) * (distance <= 0.05) * (1 + height)
 
 
 def _closure(ctx,sides):
@@ -563,121 +948,185 @@ def _closure(ctx,sides):
     return (1-(q-goal).abs()/goal.abs().clamp_min(.1)).clamp(0,1),q,goal,targets
 
 
-@reward_term(name='CloseGraspReward',stages=(2,))
-def close_grasp(ctx,progress_scale=.03,velocity_scale=1.5):
-    closure,q,goal,names = _closure(ctx,('left','right'))
-    per_hand = closure.reshape(-1,2,7)
-    state = (.15*closure.mean(-1)+.20*per_hand.mean(-1).amin(-1)
-             +.30*per_hand.topk(3,dim=-1,largest=False).values.mean(-1).amin(-1)+.35*closure.amin(-1))
-    delta = ((closure-ctx.previous('closure',closure))/progress_scale).clamp(-1,1)
-    progress = .50*delta.mean(-1)+.30*delta.topk(3,dim=-1,largest=False).values.mean(-1)+.20*delta.amin(-1)
-    motion = (((goal-q).sign()*_joints(ctx,names,velocity=True)/velocity_scale).clamp(-1,1)*(1-closure)).mean(-1)
-    return (state+(1-state)*(.12*progress+.08*motion)).clamp(-.2,1)
+class CloseGraspReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(2,), progress_scale=0.03, velocity_scale=1.5):
+        super().__init__(stages=stages, weights={})
+        _positive(progress_scale=progress_scale, velocity_scale=velocity_scale)
+        self.progress_scale = progress_scale
+        self.velocity_scale = velocity_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        closure, q, goal, names = _closure(ctx, ('left', 'right'))
+        per_hand = closure.reshape(-1, 2, 7)
+        state = 0.15 * closure.mean(-1) + 0.2 * per_hand.mean(-1).amin(-1) + 0.3 * per_hand.topk(3, dim=-1, largest=False).values.mean(-1).amin(-1) + 0.35 * closure.amin(-1)
+        delta = ((closure - ctx.previous('closure', closure)) / self.progress_scale).clamp(-1, 1)
+        progress = 0.5 * delta.mean(-1) + 0.3 * delta.topk(3, dim=-1, largest=False).values.mean(-1) + 0.2 * delta.amin(-1)
+        motion = (((goal - q).sign() * _joints(ctx, names, velocity=True) / self.velocity_scale).clamp(-1, 1) * (1 - closure)).mean(-1)
+        return (state + (1 - state) * (0.12 * progress + 0.08 * motion)).clamp(-0.2, 1)
 
 
-@reward_term(name='LeftCloseGraspReward',stages=(2,3))
-def close_left_grasp(ctx):
-    closure,_,_,_ = _closure(ctx,('left',))
-    return .4*closure.mean(-1)+.6*closure.topk(3,dim=-1,largest=False).values.mean(-1)
+class LeftCloseGraspReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3)):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        closure, _, _, _ = _closure(ctx, ('left',))
+        return 0.4 * closure.mean(-1) + 0.6 * closure.topk(3, dim=-1, largest=False).values.mean(-1)
 
 
-@reward_term(name='RightCloseGraspReward',stages=(2,3))
-def close_right_grasp(ctx):
-    closure,_,_,_ = _closure(ctx,('right',))
-    return .4*closure.mean(-1)+.6*closure.topk(3,dim=-1,largest=False).values.mean(-1)
+class RightCloseGraspReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3)):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        closure, _, _, _ = _closure(ctx, ('right',))
+        return 0.4 * closure.mean(-1) + 0.6 * closure.topk(3, dim=-1, largest=False).values.mean(-1)
 
 
-@reward_term(name='ArmDownReward',stages=(5,))
-def arms_down(ctx,rest_threshold=.35,goal_shaping_angle=.55,progress_scale=.035,velocity_scale=1.2):
-    targets = {f'{side}_{joint}_joint': scale for joint,scale in (
-        ('shoulder_pitch',2.5),('shoulder_roll',1.5),('shoulder_yaw',1.5),('elbow',2.)) for side in ('left','right')}
-    q = _joints(ctx,targets)
-    rest = (1-q.abs()/ctx.tensor(targets.values())).clamp(0,1)
-    delta = ((rest-ctx.previous('rest',rest))/progress_scale).clamp(-1,1)
-    progress = .60*delta.mean(-1)+.40*delta.topk(4,dim=-1,largest=False).values.mean(-1)
-    motion = ((-q.sign()*_joints(ctx,targets,velocity=True)/velocity_scale).clamp(-1,1)*(1-rest)).mean(-1)
-    goal = _smooth((goal_shaping_angle-q.abs().amax(-1))/(goal_shaping_angle-rest_threshold))
-    return (.55*progress+.25*motion+.20*goal).clamp(-1,1)
+class ArmDownReward(StatefulRewardTerm):
+    def __init__(self, *, stages=(5,), rest_threshold=0.35, goal_shaping_angle=0.55, progress_scale=0.035, velocity_scale=1.2):
+        super().__init__(stages=stages, weights={})
+        _positive(goal_shaping_angle=goal_shaping_angle, progress_scale=progress_scale, velocity_scale=velocity_scale)
+        if not math.isfinite(rest_threshold) or rest_threshold < 0:
+            raise ValueError("rest_threshold must be finite and nonnegative")
+        if goal_shaping_angle <= rest_threshold:
+            raise ValueError("goal_shaping_angle must exceed rest_threshold")
+        self.rest_threshold = rest_threshold
+        self.goal_shaping_angle = goal_shaping_angle
+        self.progress_scale = progress_scale
+        self.velocity_scale = velocity_scale
+
+    def __call__(self, ctx: RewardContext):
+        ctx = self.context(ctx)
+        targets = {
+            f'{side}_{joint}_joint': scale
+            for joint, scale in (('shoulder_pitch', 2.5), ('shoulder_roll', 1.5),
+                                 ('shoulder_yaw', 1.5), ('elbow', 2.0))
+            for side in ('left', 'right')
+        }
+        q = _joints(ctx, targets)
+        rest = (1 - q.abs() / ctx.tensor(targets.values())).clamp(0, 1)
+        delta = ((rest - ctx.previous('rest', rest)) / self.progress_scale).clamp(-1, 1)
+        progress = 0.6 * delta.mean(-1) + 0.4 * delta.topk(4, dim=-1, largest=False).values.mean(-1)
+        motion = ((-q.sign() * _joints(ctx, targets, velocity=True) / self.velocity_scale).clamp(-1, 1) * (1 - rest)).mean(-1)
+        goal = _smooth((self.goal_shaping_angle - q.abs().amax(-1)) / (self.goal_shaping_angle - self.rest_threshold))
+        return (0.55 * progress + 0.25 * motion + 0.2 * goal).clamp(-1, 1)
 
 
-@reward_term(name='KeepFingersOpenPenalty',stages=(5,))
-def keep_fingers_open(ctx,open_threshold=.15,closed_angle=.50):
-    names = [n for n in ctx.state.robot.joints.names if any(t in n for t in ('thumb','index','middle'))]
-    return _smooth((_joints(ctx,names).abs().amax(-1)-open_threshold)/(closed_angle-open_threshold))
+class KeepFingersOpenPenalty(RewardTerm):
+    def __init__(self, *, stages=(5,), open_threshold=0.15, closed_angle=0.5):
+        super().__init__(stages=stages, weights={})
+        _positive(closed_angle=closed_angle)
+        if not math.isfinite(open_threshold) or open_threshold < 0:
+            raise ValueError("open_threshold must be finite and nonnegative")
+        if closed_angle <= open_threshold:
+            raise ValueError("closed_angle must exceed open_threshold")
+        self.open_threshold = open_threshold
+        self.closed_angle = closed_angle
+
+    def __call__(self, ctx: RewardContext):
+        names = [n for n in ctx.state.robot.joints.names if any((t in n for t in ('thumb', 'index', 'middle')))]
+        return _smooth((_joints(ctx, names).abs().amax(-1) - self.open_threshold) / (self.closed_angle - self.open_threshold))
 
 
-@reward_term(name='ContinuousStageReward')
-def continuous_stage(ctx):
-    return ctx.state.stage.to(ctx.state.robot.position.dtype)
+class ContinuousStageReward(RewardTerm):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        return ctx.state.stage.to(ctx.state.robot.position.dtype)
 
 
-@reward_term(name='StageProgressCfg')
-def stage_progress_event(ctx):
-    return success_bonus(ctx)*ctx.state.stage.to(ctx.state.robot.position.dtype)
+class StageProgressCfg(MultiPolicyStageCompletionReward):
+    def __init__(self, *, stages=None):
+        super().__init__(stages=stages)
+
+    def __call__(self, ctx: RewardContext):
+        return super().__call__(ctx) * ctx.state.stage.to(ctx.state.robot.position.dtype)
 
 
 def _tip_forces(ctx):
     if 'tip_forces' in ctx.cache:
         return ctx.cache['tip_forces']
     contact = ctx.state.robot.contacts
-    result = ctx.state.robot.position.new_zeros((ctx.state.num_envs,6))
+    result = ctx.state.robot.position.new_zeros((ctx.state.num_envs, 6))
     if contact is not None and contact.link_a.shape[1]:
-        a,b = contact.link_a,contact.link_b
-        magnitude = contact.force.norm(dim=-1)
-        a_chair,b_chair = torch.zeros_like(contact.valid),torch.zeros_like(contact.valid)
-        for link_id in contact.chair_link_ids:
-            a_chair |= a==link_id
-            b_chair |= b==link_id
-        for column,(side,tip) in enumerate((s,t) for s in ('left','right') for t in ('thumb_2','index_1','middle_1')):
-            pair = torch.zeros_like(contact.valid)
-            for name,link_id in zip(contact.robot_link_names,contact.robot_link_ids):
-                if name.startswith(side+'_hand_') and tip in name:
-                    pair |= ((a==link_id)&b_chair)|((b==link_id)&a_chair)
-            result[:,column] = torch.where(pair&contact.valid,magnitude,0.).amax(-1)
+        key = ('tip_contact_layout', contact.robot_link_names,
+               contact.robot_link_ids, contact.chair_link_ids)
+        if key not in ctx.static_cache:
+            ids, groups = [], []
+            for group, (side, tip) in enumerate(
+                (side, tip) for side in ('left', 'right')
+                for tip in ('thumb_2', 'index_1', 'middle_1')
+            ):
+                for name, link_id in zip(contact.robot_link_names, contact.robot_link_ids):
+                    if name.startswith(side + '_hand_') and tip in name:
+                        ids.append(link_id)
+                        groups.append(group)
+            ctx.static_cache[key] = tuple(
+                torch.tensor(values, dtype=torch.long, device=result.device)
+                for values in (ids, groups, contact.chair_link_ids)
+            )
+        ids, groups, chair_ids = ctx.static_cache[key]
+        if ids.numel():
+            a, b = contact.link_a, contact.link_b
+            a_chair, b_chair = torch.isin(a, chair_ids), torch.isin(b, chair_ids)
+            pair = ((a[..., None] == ids) & b_chair[..., None]
+                    | (b[..., None] == ids) & a_chair[..., None])
+            magnitude = contact.force.norm(dim=-1)
+            per_link = torch.where(pair & contact.valid[..., None],
+                                   magnitude[..., None], 0.).amax(dim=1)
+            result.scatter_reduce_(1, groups.expand(result.shape[0], -1),
+                                   per_link, reduce='amax', include_self=True)
     ctx.cache['tip_forces'] = result
     return result
 
 
-@reward_term(name='GraspForceReward',stages=(2,),contacts=True)
-def grasp_force(ctx,force_threshold=.5):
-    score = (_tip_forces(ctx)/force_threshold).clamp(0,1).sqrt()
-    ranked = score.reshape(-1,2,3).sort(dim=-1,descending=True).values
-    return .25*score.mean(-1)+.75*ranked[:,:,1].amin(-1)
+class GraspForceReward(RewardTerm):
+    def __init__(self, *, stages=(2,), force_threshold=0.5):
+        super().__init__(stages=stages, weights={}, contacts=True)
+        _positive(force_threshold=force_threshold)
+        self.force_threshold = force_threshold
+
+    def __call__(self, ctx: RewardContext):
+        score = (_tip_forces(ctx) / self.force_threshold).clamp(0, 1).sqrt()
+        ranked = score.reshape(-1, 2, 3).sort(dim=-1, descending=True).values
+        return 0.25 * score.mean(-1) + 0.75 * ranked[:, :, 1].amin(-1)
 
 
-@reward_term(name='MaintainAnyGraspReward',stages=(3,),contacts=True)
-def maintain_grasp(ctx,robust_force=1.):
-    score = (_tip_forces(ctx)/robust_force).clamp(0,1).sqrt().reshape(-1,2,3)
-    return (.75*score.amax(-1).amin(-1)+.25*score.mean(-1).amin(-1)).clamp(0,1)-1
+class MaintainAnyGraspReward(RewardTerm):
+    def __init__(self, *, stages=(3,), robust_force=1.0):
+        super().__init__(stages=stages, weights={}, contacts=True)
+        _positive(robust_force=robust_force)
+        self.robust_force = robust_force
+
+    def __call__(self, ctx: RewardContext):
+        score = (_tip_forces(ctx) / self.robust_force).clamp(0, 1).sqrt().reshape(-1, 2, 3)
+        return (0.75 * score.amax(-1).amin(-1) + 0.25 * score.mean(-1).amin(-1)).clamp(0, 1) - 1
 
 
-@reward_term(name='LeftGraspForceReward',stages=(2,3),contacts=True)
-def left_grasp_force(ctx,force_threshold=.5):
-    return (_tip_forces(ctx)[:,:3]/force_threshold).clamp(0,1).sqrt().sort(dim=-1,descending=True).values[:,1]
+class LeftGraspForceReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3), force_threshold=0.5):
+        super().__init__(stages=stages, weights={}, contacts=True)
+        _positive(force_threshold=force_threshold)
+        self.force_threshold = force_threshold
+
+    def __call__(self, ctx: RewardContext):
+        return (_tip_forces(ctx)[:, :3] / self.force_threshold).clamp(0, 1).sqrt().sort(dim=-1, descending=True).values[:, 1]
 
 
-@reward_term(name='RightGraspForceReward',stages=(2,3),contacts=True)
-def right_grasp_force(ctx,force_threshold=.5):
-    return (_tip_forces(ctx)[:,3:]/force_threshold).clamp(0,1).sqrt().sort(dim=-1,descending=True).values[:,1]
+class RightGraspForceReward(RewardTerm):
+    def __init__(self, *, stages=(2, 3), force_threshold=0.5):
+        super().__init__(stages=stages, weights={}, contacts=True)
+        _positive(force_threshold=force_threshold)
+        self.force_threshold = force_threshold
+
+    def __call__(self, ctx: RewardContext):
+        return (_tip_forces(ctx)[:, 3:] / self.force_threshold).clamp(0, 1).sqrt().sort(dim=-1, descending=True).values[:, 1]
 
 
-_JOINT_LIMITS = {'waist_yaw_joint': (-2.618, 2.618),
- 'waist_roll_joint': (-0.52, 0.52),
- 'waist_pitch_joint': (-0.52, 0.52),
- 'left_shoulder_pitch_joint': (-3.0892, 2.6704),
- 'left_shoulder_roll_joint': (-1.5882, 2.2515),
- 'left_shoulder_yaw_joint': (-2.618, 2.618),
- 'left_elbow_joint': (-1.0472, 2.0944),
- 'left_wrist_roll_joint': (-1.972222054, 1.972222054),
- 'left_wrist_pitch_joint': (-1.614429558, 1.614429558),
- 'left_wrist_yaw_joint': (-1.614429558, 1.614429558),
- 'right_shoulder_pitch_joint': (-3.0892, 2.6704),
- 'right_shoulder_roll_joint': (-2.2515, 1.5882),
- 'right_shoulder_yaw_joint': (-2.618, 2.618),
- 'right_elbow_joint': (-1.0472, 2.0944),
- 'right_wrist_roll_joint': (-1.972222054, 1.972222054),
- 'right_wrist_pitch_joint': (-1.614429558, 1.614429558),
- 'right_wrist_yaw_joint': (-1.614429558, 1.614429558)}
+_JOINT_LIMITS = {name: JOINT_LIMITS[name] for name in UPPER_JOINT_NAMES if '_hand_' not in name}
 
 _HUMAN_LIMITS = {'waist_yaw_joint': (-1.0, 1.0),
  'waist_roll_joint': (-0.3, 0.3),
@@ -717,16 +1166,31 @@ def _limit_penalty(ctx,limits,buffer,scale):
     return ((torch.relu(low-q)+torch.relu(q-high)).mean(-1)/scale).clamp(0,1)
 
 
-@reward_term(name='DofPositionLimitsCfg')
-def joint_position_limits(ctx,limit_buffer=.05):
-    return _limit_penalty(ctx,_JOINT_LIMITS,limit_buffer,.25)
+class DofPositionLimitsCfg(RewardTerm):
+    def __init__(self, *, stages=None, limit_buffer=0.05):
+        super().__init__(stages=stages, weights={})
+        if not math.isfinite(limit_buffer) or limit_buffer < 0:
+            raise ValueError("limit_buffer must be finite and nonnegative")
+        self.limit_buffer = limit_buffer
+
+    def __call__(self, ctx: RewardContext):
+        return _limit_penalty(ctx, _JOINT_LIMITS, self.limit_buffer, 0.25)
 
 
-@reward_term(name='HumanlyDofLimitCfg')
-def human_joint_limits(ctx,limit_buffer=.05):
-    return _limit_penalty(ctx,_HUMAN_LIMITS,limit_buffer,.20)
+class HumanlyDofLimitCfg(RewardTerm):
+    def __init__(self, *, stages=None, limit_buffer=0.05):
+        super().__init__(stages=stages, weights={})
+        if not math.isfinite(limit_buffer) or limit_buffer < 0:
+            raise ValueError("limit_buffer must be finite and nonnegative")
+        self.limit_buffer = limit_buffer
+
+    def __call__(self, ctx: RewardContext):
+        return _limit_penalty(ctx, _HUMAN_LIMITS, self.limit_buffer, 0.2)
 
 
-@reward_term(name='ArmRestingPosePenaltyCfg',stages=(0,))
-def arm_resting_penalty(ctx):
-    return _limit_penalty(ctx,_RESTING_LIMITS,0.,.25)
+class ArmRestingPosePenaltyCfg(RewardTerm):
+    def __init__(self, *, stages=(0,)):
+        super().__init__(stages=stages, weights={})
+
+    def __call__(self, ctx: RewardContext):
+        return _limit_penalty(ctx, _RESTING_LIMITS, 0.0, 0.25)

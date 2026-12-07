@@ -1,8 +1,8 @@
 """Training environment built around Scenario, SceneState and Genesis.
 
     env = ChairmanEnv(scenario)
-    obs = env.reset()                    # [num_envs, num_observations]
-    obs = env.step(network_output)       # [num_envs, num_observations]
+    obs, rewards = env.reset()          # zero rewards, one [num_envs] tensor per policy
+    obs, rewards = env.step(network_output)
 
 Actions: 31 absolute upper-body/waist/finger angles followed by body-frame
 vx, vy [m/s] and yaw_rate [rad/s]. The walking model supplies the 12 leg angles.
@@ -13,15 +13,17 @@ The space descriptors below are Torch descriptors, not Gymnasium objects.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib
 import torch
 
 from core import Scenario, SceneState
-from data.robot.g1.locomotion import G1LocomotionPolicy
-from data.robot.g1.spec import G1_JOINT_NAMES, LEG_JOINT_NAMES, UPPER_JOINT_NAMES, read_joint_limits
+from configs.g1 import G1_JOINT_NAMES, LEG_JOINT_NAMES, UPPER_JOINT_NAMES
+from utils.urdf import read_joint_limits
 from utils.modules import integration
 from utils.walk import DEFAULT_CHECKPOINT, WalkingController
 from utils.checker import StageChecker, check
 from utils.reset_curiculum import StageResetCurriculum, reset as reset_with_curriculum
+from utils.rewards import RewardManager
 
 
 @dataclass(frozen=True)
@@ -56,7 +58,8 @@ class ChairmanEnv:
     def __init__(self, scenario: Scenario, *, motion_checkpoint=DEFAULT_CHECKPOINT,
                  decimation=4, observation_fields=DEFAULT_OBSERVATIONS,
                  chair_name="chair", chair_link="base_link",
-                 hand_link="right_hand_palm_link", simulation=None, walker=None, auto_reset=True):
+                 hand_link="right_hand_palm_link", simulation=None, walker=None, auto_reset=True,
+                 reward_config=None):
         if type(decimation) is not int or decimation < 1:
             raise ValueError("decimation must be a positive integer")
         if type(auto_reset) is not bool:
@@ -64,6 +67,7 @@ class ChairmanEnv:
         self.scenario = scenario
         self.auto_reset = auto_reset
         self.include_contacts = False
+        self.include_link_inertials = False
         self.include_reward_joint_targets = False
         self.num_envs = scenario.num_envs
         self.decimation = decimation
@@ -90,7 +94,16 @@ class ChairmanEnv:
             self.num_actions = len(self.action_names)
             self.walker = walker if walker is not None else WalkingController(
                 self.num_envs, self.device, checkpoint=motion_checkpoint, control_dt=self.control_dt)
-            lower, upper = read_joint_limits(scenario.resolve_path(scenario.robot.file))
+            if scenario.robot.joint_lower_limits is not None:
+                parameter_names = scenario.robot.joint_names or names
+                lower_by_name = dict(zip(parameter_names, scenario.robot.joint_values(
+                    scenario.robot.joint_lower_limits, parameter_names, "joint_lower_limits")))
+                upper_by_name = dict(zip(parameter_names, scenario.robot.joint_values(
+                    scenario.robot.joint_upper_limits, parameter_names, "joint_upper_limits")))
+                lower = tuple(lower_by_name[name] for name in G1_JOINT_NAMES)
+                upper = tuple(upper_by_name[name] for name in G1_JOINT_NAMES)
+            else:
+                lower, upper = read_joint_limits(scenario.resolve_path(scenario.robot.file), G1_JOINT_NAMES)
             max_command = self.walker.max_command.to(self.device)
             low = torch.cat((torch.tensor(lower[12:], device=self.device), -max_command))
             high = torch.cat((torch.tensor(upper[12:], device=self.device), max_command))
@@ -99,7 +112,6 @@ class ChairmanEnv:
             self.last_joint_targets = self.state.robot.joints.position.clone()
             self.episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self.reset_generation = torch.zeros_like(self.episode_steps)
-            self._robot_urdf = scenario.resolve_path(scenario.robot.file)
             self.checker = StageChecker(scenario,self.device,control_dt=self.control_dt)
             self.curriculum = StageResetCurriculum(scenario,self.state)
             self.last_step_info = {}
@@ -116,6 +128,7 @@ class ChairmanEnv:
             self.observation_space = ContinuousSpace(
                 (offset,), torch.full((offset,), -torch.inf, device=self.device),
                 torch.full((offset,), torch.inf, device=self.device))
+            self.configure_rewards(reward_config)
         except BaseException:
             if self._owns_sim:
                 self.sim.close()
@@ -124,20 +137,41 @@ class ChairmanEnv:
     def _indices(self, index, names):
         return torch.tensor([index[name] for name in names], device=self.device)
 
+    def configure_rewards(self, config=None):
+        """Own reward evaluation and enable only the physics data it needs."""
+        if config is None:
+            config = {"policies": {name: {} for name in (
+                "waist", "right_arm", "left_arm", "right_fingers", "left_fingers", "walking")}}
+        module = importlib.import_module(f"task.{self.scenario.task_name}.rewards")
+        manager = RewardManager(config, self.scenario.num_stages, self.device, task_module=module)
+        self.reward_manager = manager
+        self.include_contacts = manager.requires_contacts
+        self.include_reward_joint_targets = manager.requires_joint_targets
+        self.include_link_inertials = manager.requires_link_inertials
+        self.rewards = self._zero_rewards()
+        self.last_step_info = {}
+
+    def _zero_rewards(self):
+        return {name: self.state.robot.position.new_zeros(self.num_envs)
+                for name in self.reward_manager.weights}
+
     @torch.no_grad()
-    def reset(self, scene: SceneState | None = None, *, env_ids=None, stage0_only=False) -> torch.Tensor:
+    def reset(self, scene: SceneState | None = None, *, env_ids=None, stage0_only=False
+              ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         ids = torch.arange(self.num_envs, device=self.device) if env_ids is None else torch.as_tensor(env_ids, device=self.device)
         self.checker.invalidate()
         reset_with_curriculum(self,ids,scene=scene,stage0_only=stage0_only)
         self.last_step_info = {}
-        return self.get_observations()
+        self.reward_manager.reset(ids.long())
+        self.rewards = self._zero_rewards()
+        return self.get_observations(), self.rewards
 
     def walk(self, command: torch.Tensor) -> torch.Tensor:
         """Body-frame [vx, vy, yaw_rate] -> 12 leg joint angles."""
         return self.walker.walk(command, self.state.robot)
 
     @torch.no_grad()
-    def step(self, actions: torch.Tensor) -> torch.Tensor:
+    def step(self, actions: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
         expected = (self.num_envs, self.num_actions)
         if actions.shape != expected or not torch.isfinite(actions).all():
@@ -155,7 +189,8 @@ class ChairmanEnv:
         self.sim.set_targets(targets)
         for _ in range(self.decimation):
             self.sim.step()
-        self.state = self.sim.get_state(include_contacts=self.include_contacts)
+        self.state = self.sim.get_state(include_contacts=self.include_contacts,
+                                        include_link_inertials=self.include_link_inertials)
         previous_actions = self.previous_action.clone()
         self.previous_action.copy_(actions)
         self.last_joint_targets.copy_(targets)
@@ -168,12 +203,12 @@ class ChairmanEnv:
         self.last_step_info.update(reward_state=reward_state, actions=actions,
                                    previous_actions=previous_actions,
                                    reward_previous_state=reward_previous_state,
-                                   reward_generation=reward_generation,
-                                   robot_urdf=self._robot_urdf, robot_scale=self.scenario.robot.scale)
+                                   reward_generation=reward_generation)
         if previous_joint_targets is not None:
             self.last_step_info.update(previous_joint_targets=previous_joint_targets,joint_targets=targets)
 
-        return self.get_observations()
+        self.rewards = self.reward_manager(self)
+        return self.get_observations(), self.rewards
 
     def capture_snapshot(self, env_ids):
         result = {"physics/"+key:value for key,value in self.sim.capture_snapshot(env_ids).items()}
@@ -206,11 +241,11 @@ class ChairmanEnv:
         chair_position = chair.links.position[:, chair_index]
         chair_quaternion = chair.links.quaternion[:, chair_index]
         heading = self._yaw(chair_quaternion)-self._yaw(robot.quaternion)
-        to_body = G1LocomotionPolicy.rotate_world_to_body
+        to_body = WalkingController.rotate_world_to_body
         values = {
             "base_linear_velocity": to_body(robot.quaternion, robot.linear_velocity),
             "base_angular_velocity": to_body(robot.quaternion, robot.angular_velocity),
-            "projected_gravity": G1LocomotionPolicy.projected_gravity(robot.quaternion),
+            "projected_gravity": WalkingController.projected_gravity(robot.quaternion),
             "base_height": robot.position[:, 2:3],
             "joint_position": robot.joints.position.index_select(1, self._g1_indices),
             "joint_velocity": robot.joints.velocity.index_select(1, self._g1_indices),
@@ -230,9 +265,12 @@ class ChairmanEnv:
         values = self._observation_values()
         return torch.cat([values[field] for field in self.observation_fields], dim=-1).clone()
 
-    def get_state(self, *, render_cameras=False, include_contacts=None) -> SceneState:
+    def get_state(self, *, render_cameras=False, include_contacts=None,
+                  include_link_inertials=None) -> SceneState:
         contacts = self.include_contacts if include_contacts is None else include_contacts
-        return self.sim.get_state(render_cameras=render_cameras,include_contacts=contacts)
+        inertials = self.include_link_inertials if include_link_inertials is None else include_link_inertials
+        return self.sim.get_state(render_cameras=render_cameras, include_contacts=contacts,
+                                  include_link_inertials=inertials)
 
     def close(self):
         if self._owns_sim:

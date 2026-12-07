@@ -244,7 +244,7 @@ def test_real_genesis_curriculum_restores_velocities_and_gait_across_worlds(requ
         action[:,31] = torch.tensor([.05,.1],device=env.device)
         env.step(action)
         source = env.state
-        hidden = env.walker.policy.hidden_state.clone()
+        hidden = env.walker.hidden_state.clone()
         targets = env.last_joint_targets.clone()
         previous = env.previous_action.clone()
         assert env.state.stage.tolist() == [1,0]
@@ -265,13 +265,13 @@ def test_real_genesis_curriculum_restores_velocities_and_gait_across_worlds(requ
             assert torch.allclose(env.state.robot.joints.velocity[row],source.robot.joints.velocity[0],atol=2e-5)
             assert torch.allclose(env.state.robot.linear_velocity[row],source.robot.linear_velocity[0],atol=2e-5)
             assert torch.allclose(env.state.assets["chair"].joints.position[row],source.assets["chair"].joints.position[0],atol=2e-5)
-            assert torch.equal(env.walker.policy.hidden_state[:,row],hidden[:,0])
+            assert torch.equal(env.walker.hidden_state[:,row],hidden[:,0])
             assert torch.equal(env.last_joint_targets[row],targets[0])
             assert torch.equal(env.previous_action[row],previous[0])
         assert env.episode_steps.eq(0).all()
         env.reset(env_ids=[0],stage0_only=True)
         assert env.state.stage.tolist() == [0,1]
-        assert env.walker.policy.hidden_state[:,0].eq(0).all()
+        assert env.walker.hidden_state[:,0].eq(0).all()
 
 
 def test_disk_roundtrip_capacity_and_no_reexport(tmp_path):
@@ -331,8 +331,12 @@ def test_disk_probability_is_per_snapshot_and_newest_files_fill_capacity(tmp_pat
     os.utime(first, ns=(1, 1))
     env.curriculum.scenario = replace(scenario, disk_save_probability=1.)
     env.curriculum.record(1, {"x": torch.tensor([[10], [11]], device="cpu")})
+    assert env.curriculum.recorded_counts == [0, 6, 0]
+    assert env.curriculum.disk_saved_counts == [0, 4, 0]
     loaded = Env(replace(scenario, enable_disk_load=True))
     assert loaded.curriculum.snapshot_counts == (0, 3, 0)
+    assert loaded.curriculum.disk_loaded_counts == [0, 3, 0]
+    assert loaded.curriculum.disk_saved_counts == loaded.curriculum.recorded_counts == [0, 0, 0]
     assert sorted(loaded.curriculum.banks[1]["x"].flatten().tolist()) == [2, 10, 11]
 
 

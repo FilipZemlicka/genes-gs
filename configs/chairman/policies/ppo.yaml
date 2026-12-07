@@ -1,6 +1,6 @@
 # New ChairmanEnv: six independent actors, critics and optimizers.
 name: multi_ppo
-# Task functions, stages and weights default to task/chairman/rewards.py.
+# Reward classes define stages, parameters and weights in task/chairman/rewards.py.
 # Optional per-term overrides, e.g. RightHandDistanceReward: {stages: [0, 1]}.
 reward_terms: {}
 # Optional policies.<name>.rewards replaces that policy's task weight map.

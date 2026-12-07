@@ -6,7 +6,8 @@ import torch
 from core import AssetState, CameraState, JointState, LinkState, RobotState, RoomState, SceneState
 from task.chairman import checker
 from task.chairman.reset import init_stage0
-from data.robot.g1.spec import G1_JOINT_NAMES
+from task.chairman import reset as task_reset
+from configs.g1 import G1_JOINT_NAMES
 
 
 def initial_scene(n=3, device="cpu"):
@@ -60,14 +61,30 @@ def test_non_goal_typed_checkers_return_independent_masks_without_state_mutation
     assert torch.equal(before,state.robot.position)
 
 
-def test_stage0_targets_preserve_initial_poses_zero_velocities_and_do_not_copy_links():
+def assert_stage0_distribution(state):
+    chair = state.assets["chair"]
+    for values, bounds in (
+        (state.robot.position[:, 0], task_reset.STAGE0_ROBOT_X_RANGE),
+        (state.robot.position[:, 1], task_reset.STAGE0_ROBOT_Y_RANGE),
+        (chair.position[:, 0], task_reset.STAGE0_CHAIR_X_RANGE),
+        (chair.position[:, 1], task_reset.STAGE0_CHAIR_Y_RANGE),
+        (2 * torch.atan2(chair.quaternion[:, 3], chair.quaternion[:, 0]), task_reset.STAGE0_CHAIR_ROT_RANGE),
+    ):
+        assert ((values >= bounds[0]) & (values <= bounds[1])).all()
+    assert state.robot.position[:, 2].eq(.8).all()
+    assert chair.position[:, 2].eq(0.).all()
+    assert chair.quaternion[:, 1:3].eq(0).all()
+    torch.testing.assert_close(chair.quaternion.norm(dim=-1), torch.ones_like(chair.quaternion[:, 0]))
+
+
+def test_stage0_targets_randomize_poses_zero_velocities_and_do_not_copy_links():
     source = initial_scene()
     result = init_stage0(source)
     assert isinstance(result.robot,RobotState)
     assert result is not source and result.robot is not source.robot
-    assert torch.equal(result.robot.position,source.robot.position)
+    assert_stage0_distribution(result)
+    assert torch.equal(result.robot.quaternion,source.robot.quaternion)
     assert torch.equal(result.robot.joints.position,source.robot.joints.position)
-    assert torch.equal(result.assets["chair"].position,source.assets["chair"].position)
     assert torch.equal(result.assets["chair"].joints.position,source.assets["chair"].joints.position)
     assert result.robot.linear_velocity.eq(0).all() and result.robot.angular_velocity.eq(0).all()
     assert result.robot.joints.velocity.eq(0).all()
@@ -99,7 +116,7 @@ def test_reusable_output_buffers_and_visual_only_room():
     assert init_stage0(source,out=result) is result
     assert pointers == (result.robot.position.data_ptr(),result.robot.joints.position.data_ptr(),
                         result.assets["chair"].position.data_ptr(),result.room.position.data_ptr())
-    assert torch.equal(result.robot.position,source.robot.position)
+    assert_stage0_distribution(result)
     assert torch.equal(result.room.position,source.room.position)
     assert result.room.geometry is None and result.room.gaussian_file == Path("room.ply")
     with pytest.raises(ValueError,match="separate"):
@@ -126,3 +143,28 @@ def test_scene_without_room_or_cameras():
     source.cameras = {}
     result = init_stage0(source)
     assert result.room is None and result.cameras == {}
+
+
+def test_randomization_is_per_world_seeded_and_keeps_source_unchanged():
+    source = initial_scene(n=128)
+    robot_position = source.robot.position.clone()
+    chair_position = source.assets['chair'].position.clone()
+    chair_quaternion = source.assets['chair'].quaternion.clone()
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(17)
+        first = init_stage0(source)
+        torch.manual_seed(17)
+        repeated = init_stage0(source)
+        fresh = init_stage0(source)
+    assert_stage0_distribution(first)
+    torch.testing.assert_close(first.robot.position, repeated.robot.position)
+    torch.testing.assert_close(first.assets['chair'].position, repeated.assets['chair'].position)
+    torch.testing.assert_close(first.assets['chair'].quaternion, repeated.assets['chair'].quaternion)
+    assert not torch.equal(first.robot.position, fresh.robot.position)
+    assert first.robot.position[:, 0].unique().numel() > 1
+    assert first.assets['chair'].quaternion[:, 3].unique().numel() > 1
+    torch.testing.assert_close(source.robot.position, robot_position)
+    torch.testing.assert_close(source.assets['chair'].position, chair_position)
+    torch.testing.assert_close(source.assets['chair'].quaternion, chair_quaternion)
+    assert first.robot.position.device == source.robot.position.device
+    assert first.assets['chair'].quaternion.dtype == source.assets['chair'].quaternion.dtype

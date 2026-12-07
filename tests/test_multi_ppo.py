@@ -17,10 +17,12 @@ def make_env():
     for state in (sim.initial, sim.state):
         links = state.robot.links
         links.names += ("left_hand_palm_link",)
-        links.position = torch.cat((links.position, links.position.clone()*2), dim=1)
-        links.quaternion = torch.cat((links.quaternion, links.quaternion.clone()), dim=1)
+        links.position = torch.cat((links.position, links.position[:, :1].clone()*2), dim=1)
+        links.quaternion = torch.cat((links.quaternion, links.quaternion[:, :1].clone()), dim=1)
+        links.linear_velocity = torch.cat((links.linear_velocity, links.linear_velocity[:, :1].clone()), dim=1)
+        links.angular_velocity = torch.cat((links.angular_velocity, links.angular_velocity[:, :1].clone()), dim=1)
     env = ChairmanEnv(scenario(), simulation=sim, walker=FakeWalker(),
-                      observation_fields=observation_fields(config))
+                      observation_fields=observation_fields(config), reward_config=config)
     env.reset()
     return env, config
 
@@ -47,7 +49,7 @@ def test_partition_observations_and_physical_actions():
     changed[:, index] += 10
     after, _ = policy.act(changed, deterministic=True)
     assert torch.equal(baseline[:,policy.action_indices["waist"]], after[:,policy.action_indices["waist"]])
-    assert env.step(action).shape == obs.shape
+    assert env.step(action)[0].shape == obs.shape
 
 
 def test_rollout_update_per_policy_rewards_and_checkpoint(tmp_path):
@@ -105,3 +107,36 @@ def test_gae_distinguishes_timeout_from_terminal_and_stops_at_reset():
     terminated = torch.tensor([[False,True],[True,True]],device="cpu")
     advantage, _ = compute_gae(reward, value, next_value, done, terminated, .9, .95)
     assert torch.equal(advantage[0],torch.tensor([10.,1.],device="cpu"))
+
+
+def test_collect_consumes_environment_rewards_and_evaluates_each_step_once(monkeypatch):
+    env, config = make_env()
+    policy = MultiPPO(env, config)
+    assert not hasattr(policy, 'reward_manager')
+    from unittest.mock import Mock
+    compute = Mock(wraps=env.reward_manager.compute)
+    monkeypatch.setattr(env.reward_manager, 'compute', compute)
+    batch = policy.collect(env, rollout_steps=3)
+    assert compute.call_count == 3
+    for name in policy.models:
+        assert batch[name]['reward'].shape == (3, 2)
+        torch.testing.assert_close(batch[name]['reward'][-1], env.rewards[name])
+
+
+def test_policy_does_not_override_environment_reward_configuration():
+    env, config = make_env()
+    rewards = deepcopy(config)
+    for item in rewards['policies'].values():
+        item['rewards'] = {}
+    rewards['policies']['waist']['rewards'] = {'TerminationCfg': 3.}
+    env.configure_rewards(rewards)
+    manager = env.reward_manager
+    policy = MultiPPO(env, config)
+    assert env.reward_manager is manager
+    env.checker.limits.fill_(.019)
+    obs, values = env.step(torch.zeros(2, 34))
+    assert env.last_step_info['done'].all()
+    torch.testing.assert_close(values['waist'], torch.full((2,), 3.))
+    assert all(value.eq(0).all() for name, value in values.items() if name != 'waist')
+    # Returned reward belongs to the terminal step, despite auto-reset observations.
+    assert env.state.stage.eq(0).all() and obs.shape == (2, env.num_observations)

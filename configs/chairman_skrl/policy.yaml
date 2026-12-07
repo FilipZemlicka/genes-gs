@@ -1,0 +1,132 @@
+# Six independent policies/critics. Per-policy IPPO overrides use skrl parameter names.
+# training.rollout_steps defines the shared rollout length. Latent Gaussian actions
+# are transformed by tanh into physical bounds in ChairmanEnvSK.
+policy:
+  name: skrl_ippo
+  reward_terms: {}
+  defaults:
+    actor_hidden_dims:
+    - 256
+    - 128
+    critic_hidden_dims:
+    - 256
+    - 128
+    activation: elu
+    initial_std: 0.5
+  policies:
+    right_arm:
+      actor_hidden_dims:
+      - 256
+      - 128
+      learning_rate: 0.0003
+      observations:
+      - projected_gravity
+      - chair_position
+      - right_hand_position
+      - stage
+      - field: joint_position
+        group: right_arm
+      - field: joint_velocity
+        group: right_arm
+      - field: previous_action
+        group: right_arm
+    right_fingers:
+      actor_hidden_dims:
+      - 128
+      - 64
+      critic_hidden_dims:
+      - 128
+      - 64
+      learning_rate: 0.0002
+      observations:
+      - chair_position
+      - right_hand_position
+      - stage
+      - field: joint_position
+        group: right_fingers
+      - field: joint_velocity
+        group: right_fingers
+      - field: previous_action
+        group: right_fingers
+    left_arm:
+      actor_hidden_dims:
+      - 256
+      - 128
+      learning_rate: 0.0003
+      observations:
+      - projected_gravity
+      - chair_position
+      - left_hand_position
+      - stage
+      - field: joint_position
+        group: left_arm
+      - field: joint_velocity
+        group: left_arm
+      - field: previous_action
+        group: left_arm
+    left_fingers:
+      actor_hidden_dims:
+      - 128
+      - 64
+      critic_hidden_dims:
+      - 128
+      - 64
+      learning_rate: 0.0002
+      observations:
+      - chair_position
+      - left_hand_position
+      - stage
+      - field: joint_position
+        group: left_fingers
+      - field: joint_velocity
+        group: left_fingers
+      - field: previous_action
+        group: left_fingers
+    waist:
+      actor_hidden_dims:
+      - 128
+      - 64
+      learning_rate: 0.0003
+      observations:
+      - projected_gravity
+      - base_angular_velocity
+      - chair_position
+      - stage
+      - field: joint_position
+        group: waist
+      - field: joint_velocity
+        group: waist
+      - field: previous_action
+        group: waist
+    walking:
+      actor_hidden_dims:
+      - 256
+      - 128
+      learning_rate: 0.0003
+      observations:
+      - base_linear_velocity
+      - base_angular_velocity
+      - projected_gravity
+      - base_height
+      - chair_position
+      - chair_heading
+      - stage
+      - field: joint_position
+        group: legs
+      - field: joint_velocity
+        group: legs
+      - field: previous_action
+        group: walking
+  ippo:
+    learning_rate: 0.0003
+    learning_epochs: 4
+    mini_batches: 4
+    discount_factor: 0.99
+    gae_lambda: 0.95
+    grad_norm_clip: 1.0
+    ratio_clip: 0.2
+    value_clip: 0.0
+    entropy_loss_scale: 0.005
+    value_loss_scale: 0.5
+    time_limit_bootstrap: true
+    mixed_precision: false

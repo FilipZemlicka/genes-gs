@@ -3,8 +3,8 @@ policy_config: chairman/policies/ppo
 output_directory: outputs/chairman
 environment:
   backend: cuda
-  num_envs: 64
-  headless: true
+  num_envs: 2
+  headless: false
   free_base: true
   seed: 1
   dt: 0.005
@@ -27,6 +27,7 @@ training:
   iterations: 1000             # additional updates, also when resuming
   rollout_steps: 32
   save_interval: 50
+  tensorboard: true
   checkpoint: null             # optional full checkpoint path for resume
 evaluation:
   model_directory: outputs/chairman/REPLACE_WITH_TRAINING_RUN

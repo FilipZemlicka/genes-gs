@@ -19,7 +19,7 @@ def main():
             raise ValueError(f"Unknown bridge command: {command!r}")
         with contextlib.redirect_stdout(sys.stderr):
             from gaussian_renderer import GSRenderer
-            from data.robot.g1.gaussians import collect_upstream_g1_gaussians, apply_pose_driven_gaussian_links
+            from utils.gaussians import collect_upstream_g1_gaussians, apply_pose_driven_gaussian_links
             from data.rooms.room.room import describe as room_description
             from bridge.pose_bridge import camera_matrix
             from utils.config import ROOT

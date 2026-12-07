@@ -15,6 +15,26 @@ python main.py --headless --video outputs/chairman_env_demo.mp4
 Popis akcí, pozorování a resetů: [env/README.md](env/README.md).
 Popis fyzikálního rozhraní: [genesis/README.md](genesis/README.md).
 
+Typované konfigurace scény jsou rozdělené podle účelu v `core/`:
+
+- `scenario.py` — složení scény a společné nastavení simulace a úlohy (`Scenario`).
+- `assets.py` — fyzické assety (`AssetConfig`).
+- `robot.py` — robot, klouby a parametry řízení (`RobotConfig`).
+- `room.py` — místnost a metadata pro GS renderer (`RoomConfig`).
+- `camera.py` — umístění a parametry kamer (`CameraConfig`).
+- `pose.py` — sdílená pozice a orientace (`Pose`).
+
+Všechny tyto třídy lze nadále importovat přímo z `core`.
+
+Konkrétní hodnoty G1 jsou na jednom místě v [configs/g1.py](configs/g1.py).
+`make_g1_config()` vytvoří nezávislou instanci `RobotConfig`; používá ji
+hlavní běh i joint demo. Zde se upravují gainy, momenty, polohové limity,
+výchozí klouby, URDF a Gaussian modely.
+
+`data/robot/g1` obsahuje pouze URDF/meshe, Gaussian soubory a model `motion.pt`.
+Chůze je v `utils/walk.py`, mapování splatů v `utils/gaussians.py` a čtení
+kloubových limitů z URDF v `utils/urdf.py`.
+
 Aktuální šestice PPO politik má společné parametry v
 [configs/chairman/policies/ppo.yaml](configs/chairman/policies/ppo.yaml).
 Režim běhu vybírá samostatná konfigurace:
@@ -121,11 +141,6 @@ genes-gs_v2/
 │   │   │   └── gaussians/        # geometrická GS aproximace židle
 │   │   └── table/table.py        # zatím procedurální box; standardně vypnutý
 │   ├── robot/g1/
-│   │   ├── g1.py                 # popis robota a vytvoření řízení
-│   │   ├── spec.py               # klouby, limity a parametry aktuátorů
-│   │   ├── controller.py         # kombinace horního těla a chůze
-│   │   ├── locomotion.py         # inference existující pohybové politiky
-│   │   ├── gaussians.py          # mapování GS objektů na linky
 │   │   ├── urdf/
 │   │   ├── gaussians/
 │   │   └── policies/motion.pt

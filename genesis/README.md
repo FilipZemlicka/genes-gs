@@ -3,6 +3,74 @@
 `Scenario` definuje objekty a parametry při vytvoření simulace. `SceneState`
 popisuje jejich aktuální polohy a kloubové stavy.
 
+## Konfigurace robota
+
+`core/robot.py` obsahuje model, podklady pro renderování a fyzikální parametry
+robota. Původní `file`, `kp`, `kd` a `force_limit` zůstávají podporované.
+
+```python
+from core import RobotConfig, Pose
+
+robot = RobotConfig(
+    name="robot",
+    urdf_file="data/robot/example/robot.urdf",  # alternativa k file
+    gaussian_dir="data/robot/example/gaussians",
+    gaussian_files={"hand": "data/robot/example/custom_hand.ply"},
+    pose=Pose(position=(0., 0., .8)),
+    fixed=False,
+    joint_names=("elbow", "wrist"),
+    link_names=("arm", "hand"),
+    base_link_name="base",
+    merge_fixed_links=True,
+    links_to_keep=("hand",),
+    initial_joint_positions=(0., 0.),
+    kp={"elbow": 100., "wrist": 20.},
+    kd=2.,
+    stiffness=0.,
+    damping=(.1, .05),
+    armature=.01,
+    frictionloss=.02,
+    force_limit=(30., 5.),
+    velocity_limit=(2., 3.),
+    joint_lower_limits=(-1., -.5),
+    joint_upper_limits=(1., .5),
+    friction=.7,
+    gravity_compensation=0.,
+)
+```
+
+- `joint_names` vybírá řízené skalární klouby a jejich pořadí. Prázdné pole
+  znamená všechny skalární klouby z modelu. Názvy se ověřují proti modelu.
+- `kp`, `kd`, `stiffness`, `damping`, `armature`, `frictionloss`, `force_limit`,
+  `velocity_limit` a oba polohové limity přijímají jednu společnou hodnotu,
+  vektor v pořadí `joint_names`, nebo kompletní slovník podle jmen kloubů.
+  `initial_joint_positions` je vektor v tomto pořadí.
+- `kp` a `kd` jsou zesílení PD regulátoru. `stiffness` a `damping` nastavují
+  pasivní pružinu a tlumení fyzikálního kloubu. `armature` přidává setrvačnost
+  pohonu a `frictionloss` tření kloubu. `None` ponechá hodnotu modelu/Genesis.
+- `force_limit` omezuje sílu či moment pohonu symetricky. Dvojice
+  `joint_lower_limits`, `joint_upper_limits` mění limity přímo v solveru;
+  řídicí cíle a rozsah akcí `ChairmanEnv` se omezují na stejné meze.
+- `velocity_limit` omezuje vzdálenost řídicího cíle od aktuální polohy na
+  `velocity_limit * Scenario.dt` při každém fyzikálním kroku. Jde o regulaci
+  cíle polohy, nikoli tvrdý limit skutečné rychlosti: setrvačnost, kontakty
+  nebo vnější síly jej mohou překročit. U rotačních kloubů jsou jednotky
+  rad, rad/s a N·m; u posuvných m, m/s a N.
+- `link_names` deklaruje požadované linky, `base_link_name` ověřuje kořenový
+  link. Stav nadále obsahuje všechny linky modelu. Požadované linky,
+  `links_to_keep` a explicitně mapované Gaussian linky se zachovají při
+  slučování fixních spojů.
+- `gaussian_dir` hledá PLY soubory pojmenované přesně `<link>.ply`.
+  `gaussian_files` přiřazuje vlastní soubory konkrétním linkům a má přednost.
+  `sim.get_robot_gaussian_files()` vrací absolutní cesty pro externí renderer;
+  samotný Genesis tím nezačne vykreslovat splaty. Soubory mají být v lokálním
+  rámci odpovídajícího linku. Chybějící explicitní soubor nebo adresář je chyba;
+  link bez odpovídajícího souboru v adresáři se vynechá.
+- `convexify`, `recompute_inertia` a `requires_jac_and_IK` řídí import geometrie.
+  `friction` je kontaktní tření, `density` hustota pro odhad hmotnosti z geometrie
+  a `gravity_compensation=1` kompenzuje gravitaci. Hmotnosti a tenzory setrvačnosti
+  se standardně načítají z URDF; `density` je automaticky nepřepíše.
+
 ## Čtení linků a jointů
 
 ```python
@@ -22,6 +90,24 @@ joint_body_orientation = joint_bodies.quaternion
 joint_body_velocity = joint_bodies.linear_velocity
 joint_body_angular_velocity = joint_bodies.angular_velocity
 ```
+
+Pro těžiště a hmotnosti robotích linků použij volitelný snapshot:
+
+```python
+state = sim.get_state(include_link_inertials=True)
+centers = state.robot.links.center_of_mass  # [num_envs, num_links, 3], metry
+masses = state.robot.links.mass             # [num_envs, num_links], kg
+parents = state.robot.links.parent_names    # rodič každého linku, None pro kořen
+```
+
+Polohy těžišť pocházejí z Genesis `get_links_pos(ref="link_com")`. Hmotnosti
+pocházejí z aktuálních inertial dat solveru včetně per-env `mass_shift`.
+Používá se načtený model, včetně slučování fixních linků a změn setrvačnosti.
+Tyto údaje se načítají pouze na žádost, jednou pro daný snapshot. Bez žádosti
+jsou `center_of_mass` a `mass` rovné `None`; topologie je dostupná vždy.
+Snapshot drží vlastní kopie tensorů, které nezmění další krok ani reset.
+Těžiště používají stejné souřadnicové osy jako ostatní prostorové stavy;
+zohledňují fyzikální inertial offsety místo počátku linku.
 
 Každý link má **13 hodnot** v pořadí `xyz`, kvaternion `wxyz`, lineární rychlost
 `xyz`, úhlová rychlost `xyz`. Na sbalení do jednoho tensoru se paměť alokuje až

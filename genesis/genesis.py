@@ -15,10 +15,13 @@ This module has no task, reward, policy, curriculum or YAML dependencies.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from pathlib import Path
 from time import perf_counter, sleep
 import torch
 
-from core.scenario import AssetConfig, Scenario
+from core.assets import AssetConfig
+from core.robot import RobotConfig
+from core.scenario import Scenario
 from core.state import AssetState, CameraState, ContactState, JointState, LinkState, RobotState, RoomState, SceneState
 
 
@@ -27,6 +30,7 @@ class _EntityLayout:
     joint_names: tuple[str, ...]
     dof_indices: list[int]
     link_names: tuple[str, ...]
+    parent_names: tuple[str | None, ...]
     child_link_names: tuple[str, ...]
     child_link_indices: torch.Tensor
     root_index: int
@@ -53,6 +57,9 @@ class Genesis:
         self.stage = torch.zeros(scenario.num_envs, dtype=torch.long, device=self.device)
         self._stage_physics_steps = torch.zeros_like(self.stage)
         self._joint_targets = None
+        self._joint_lower_limits = None
+        self._joint_upper_limits = None
+        self._joint_velocity_limit = None
         if self.device.type != scenario.backend:
             raise RuntimeError("Genesis is already initialized on a different backend")
         self.scene = gs.Scene(
@@ -98,17 +105,37 @@ class Genesis:
                 raise FileNotFoundError(s.resolve_path(entity.file))
         if s.room and s.room.gaussian_file and not s.resolve_path(s.room.gaussian_file).is_file():
             raise FileNotFoundError(s.resolve_path(s.room.gaussian_file))
+        if s.robot.gaussian_dir is not None and not s.resolve_path(s.robot.gaussian_dir).is_dir():
+            raise FileNotFoundError(s.resolve_path(s.robot.gaussian_dir))
+        for path in s.robot.gaussian_files.values():
+            if not s.resolve_path(path).is_file():
+                raise FileNotFoundError(s.resolve_path(path))
 
     def _spawn(self, gs, config: AssetConfig):
         options = dict(file=str(self.scenario.resolve_path(config.file)),
                        pos=config.pose.position, quat=config.pose.quaternion,
                        fixed=config.fixed, scale=config.scale,
                        collision=config.collision, visualization=config.visualization)
+        material = None
+        if isinstance(config, RobotConfig):
+            if config.convexify is not None:
+                options["convexify"] = config.convexify
+            options["recompute_inertia"] = config.recompute_inertia
+            if config.morph == "urdf":
+                options["requires_jac_and_IK"] = config.requires_jac_and_IK
+                options["links_to_keep"] = tuple(dict.fromkeys((
+                    *config.links_to_keep, *config.link_names, *config.gaussian_files,
+                    *((config.base_link_name,) if config.base_link_name else ()),
+                )))
+            material = gs.materials.Rigid(
+                friction=config.friction, rho=config.density,
+                gravity_compensation=config.gravity_compensation,
+            )
         if config.morph == "urdf":
             morph = gs.morphs.URDF(**options, merge_fixed_links=config.merge_fixed_links)
         else:
             morph = gs.morphs.Mesh(**options)
-        return self.scene.add_entity(morph, name=config.name)
+        return self.scene.add_entity(morph, name=config.name, **({"material": material} if material is not None else {}))
 
     @staticmethod
     def _joints(entity, names=()):
@@ -120,31 +147,56 @@ class Genesis:
         return tuple(joint.name for joint in joints), [int(joint.dofs_idx_local[0]) for joint in joints]
 
     def _joint_vector(self, value, name):
-        result = torch.as_tensor(value, dtype=torch.float32, device=self.device)
-        if result.ndim == 0:
-            result = result.expand(len(self.joint_names))
+        values = RobotConfig.joint_values(value, self.joint_names, name)
+        result = torch.as_tensor(values, dtype=torch.float32, device=self.device)
         if result.shape != (len(self.joint_names),) or not torch.isfinite(result).all():
             raise ValueError(f"{name} needs one finite value or {len(self.joint_names)} values")
         return result
 
     def _configure_robot(self):
         cfg = self.scenario.robot
+        available_links = {link.name for link in self.robot.links}
+        required_links = set(cfg.link_names) | set(cfg.links_to_keep) | set(cfg.gaussian_files)
+        if cfg.base_link_name is not None and cfg.base_link_name != self.robot.base_link.name:
+            raise ValueError(f"Robot base_link_name does not match {self.robot.base_link.name!r}")
+        if missing := required_links - available_links:
+            raise ValueError(f"Robot model is missing links: {sorted(missing)}")
         if not self.joint_names:
-            if cfg.initial_joint_positions:
-                raise ValueError("Robot has no scalar joints for initial_joint_positions")
+            if cfg.initial_joint_positions or any(getattr(cfg, name) is not None for name in (
+                "stiffness", "damping", "armature", "frictionloss", "force_limit",
+                "velocity_limit", "joint_lower_limits", "joint_upper_limits",
+            )):
+                raise ValueError("Robot has no scalar joints for configured joint parameters")
             return
         kp, kd = self._joint_vector(cfg.kp, "kp"), self._joint_vector(cfg.kd, "kd")
         if (kp < 0).any() or (kd < 0).any():
             raise ValueError("Robot gains must be non-negative")
         self.robot.set_dofs_kp(kp, dofs_idx_local=self._joint_indices)
         self.robot.set_dofs_kv(kd, dofs_idx_local=self._joint_indices)
+        for name in ("stiffness", "damping", "armature", "frictionloss"):
+            if (value := getattr(cfg, name)) is not None:
+                getattr(self.robot, "set_dofs_" + name)(
+                    self._joint_vector(value, name), dofs_idx_local=self._joint_indices)
         if cfg.force_limit is not None:
             limit = self._joint_vector(cfg.force_limit, "force_limit")
             if (limit <= 0).any():
                 raise ValueError("Robot force_limit must be positive")
             self.robot.set_dofs_force_range(-limit, limit, dofs_idx_local=self._joint_indices)
+        if cfg.joint_lower_limits is not None:
+            lower = self._joint_vector(cfg.joint_lower_limits, "joint_lower_limits")
+            upper = self._joint_vector(cfg.joint_upper_limits, "joint_upper_limits")
+            if (lower >= upper).any():
+                raise ValueError("Robot joint lower limits must be below upper limits")
+            # This installed Genesis exposes the setter on its public rigid solver.
+            global_indices = [self.robot.get_joint(name).dofs_idx[0] for name in self.joint_names]
+            self.scene.sim.rigid_solver.set_dofs_limit(lower, upper, dofs_idx=global_indices)
+            self._joint_lower_limits, self._joint_upper_limits = lower, upper
+        if cfg.velocity_limit is not None:
+            self._joint_velocity_limit = self._joint_vector(cfg.velocity_limit, "velocity_limit")
         if cfg.initial_joint_positions:
             initial = self._joint_vector(cfg.initial_joint_positions, "initial_joint_positions")
+            if self._joint_lower_limits is not None and ((initial < self._joint_lower_limits) | (initial > self._joint_upper_limits)).any():
+                raise ValueError("Robot initial_joint_positions exceed configured joint limits")
             initial = initial.expand(self.scenario.num_envs, -1).clone()
             self.robot.set_dofs_position(initial, self._joint_indices, zero_velocity=True)
         self.set_targets(self.robot.get_dofs_position(self._joint_indices))
@@ -161,12 +213,41 @@ class Genesis:
         expected = (self.scenario.num_envs, len(self.joint_names))
         if targets.shape != expected or not torch.isfinite(targets).all():
             raise ValueError(f"targets must be finite with shape {expected}")
-        if self.joint_names:
-            self.robot.control_dofs_position(targets, dofs_idx_local=self._joint_indices)
+        if getattr(self, "_joint_lower_limits", None) is not None:
+            targets = targets.clamp(self._joint_lower_limits, self._joint_upper_limits)
         if self._joint_targets is None:
             self._joint_targets = targets.detach().clone()
         else:
             self._joint_targets.copy_(targets)
+        self._apply_joint_targets()
+
+    def _apply_joint_targets(self):
+        if not self.joint_names or self._joint_targets is None:
+            return
+        targets = self._joint_targets
+        if getattr(self, "_joint_velocity_limit", None) is not None:
+            current = self.robot.get_dofs_position(self._joint_indices)
+            delta = self._joint_velocity_limit * self.scenario.dt
+            targets = current + (targets-current).clamp(-delta, delta)
+            if self._joint_lower_limits is not None:
+                targets = targets.clamp(self._joint_lower_limits, self._joint_upper_limits)
+        self.robot.control_dofs_position(targets, dofs_idx_local=self._joint_indices)
+
+    def get_robot_gaussian_files(self) -> dict[str, Path]:
+        """Resolved link -> PLY paths for an external renderer; does not render.
+
+        Directory entries use exact link names. Explicit mappings override them.
+        No fuzzy matching is used for differently named model parts.
+        """
+        self._ensure_open()
+        cfg = self.scenario.robot
+        files = {}
+        if cfg.gaussian_dir is not None:
+            directory = self.scenario.resolve_path(cfg.gaussian_dir)
+            files = {link.name: directory / f"{link.name}.ply" for link in self.robot.links
+                     if (directory / f"{link.name}.ply").is_file()}
+        files.update({name: self.scenario.resolve_path(path) for name, path in cfg.gaussian_files.items()})
+        return files
 
     def step(self) -> None:
         """Advance all parallel environments by exactly one physics step."""
@@ -177,6 +258,8 @@ class Genesis:
                 self._next_step_time = now
             self._next_step_time += self.scenario.dt
         self.invalidate_state_cache()
+        if getattr(self, "_joint_velocity_limit", None) is not None:
+            self._apply_joint_targets()
         self.scene.step()
         self.step_count += 1
         self._stage_physics_steps += 1
@@ -384,9 +467,11 @@ class Genesis:
         if config.name not in self._state_layouts:
             names, indices = self._joints(entity, self.joint_names if entity is self.robot else ())
             children = [entity.get_joint(name).link for name in names]
+            link_names_by_index = {link.idx: link.name for link in entity.links}
             self._state_layouts[config.name] = _EntityLayout(
                 joint_names=names, dof_indices=indices,
                 link_names=tuple(link.name for link in entity.links),
+                parent_names=tuple(link_names_by_index.get(link.parent_idx) for link in entity.links),
                 child_link_names=tuple(link.name for link in children),
                 child_link_indices=torch.tensor([link.idx_local for link in children], dtype=torch.long, device=self.device),
                 root_index=entity.base_link.idx_local,
@@ -404,7 +489,8 @@ class Genesis:
         solver_position = entity.get_links_pos(relative=False)
         linear_velocity = self._copy(entity.get_links_vel())
         linear_velocity.add_(torch.linalg.cross(angular_velocity, position-solver_position, dim=-1))
-        links = LinkState(layout.link_names, position, quaternion, linear_velocity, angular_velocity)
+        links = LinkState(layout.link_names, position, quaternion, linear_velocity, angular_velocity,
+                          parent_names=layout.parent_names)
         empty = lambda: torch.empty((self.scenario.num_envs, 0), device=self.device)
         joints = JointState(
             names=layout.joint_names,
@@ -425,7 +511,8 @@ class Genesis:
         )
 
     @torch.no_grad()
-    def get_state(self, *, render_cameras: bool = False, include_contacts: bool = False) -> SceneState:
+    def get_state(self, *, render_cameras: bool = False, include_contacts: bool = False,
+                  include_link_inertials: bool = False) -> SceneState:
         """Read a typed snapshot; optionally include camera RGB frames.
 
         Repeated reads return the SAME object until step/reset. Treat it as
@@ -436,6 +523,8 @@ class Genesis:
         if self._state_cache is not None:
             if include_contacts and self._state_cache.robot.contacts is None:
                 self._state_cache.robot.contacts = self._read_contacts()
+            if include_link_inertials and self._state_cache.robot.links.center_of_mass is None:
+                self._read_robot_link_inertials(self._state_cache.robot.links)
             if render_cameras:
                 for name in self.cameras:
                     self._state_cache.cameras[name] = self.get_camera_state(name, render=True)
@@ -465,7 +554,22 @@ class Genesis:
         )
         if include_contacts:
             self._state_cache.robot.contacts = self._read_contacts()
+        if include_link_inertials:
+            self._read_robot_link_inertials(self._state_cache.robot.links)
         return self._state_cache
+
+    def _read_robot_link_inertials(self, links):
+        """Capture solver COM positions and effective masses before any auto-reset.
+
+        Read once per requested snapshot. Include per-environment mass shifts,
+        which Genesis stores separately from the model's inertial masses.
+        """
+        center_of_mass = self._copy(self.robot.get_links_pos(ref="link_com"))
+        model_mass = self.robot.get_links_inertial_mass()
+        mass_shift = self.scene.sim.rigid_solver.get_links_mass_shift(
+            links_idx=list(range(self.robot.link_start, self.robot.link_end)))
+        mass = self._copy(model_mass + mass_shift)
+        links.center_of_mass, links.mass = center_of_mass, mass
 
     def _read_contacts(self):
         if "chair" not in self.assets:

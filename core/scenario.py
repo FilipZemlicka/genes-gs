@@ -1,6 +1,8 @@
 """Typed description of what to spawn, without constructing a simulator.
 
 Example:
+    from core import AssetConfig, Pose, RobotConfig, Scenario
+
     scenario = Scenario(
         robot=RobotConfig(name="g1", file="data/robot/g1/urdf/g1_mygym.urdf"),
         assets=(AssetConfig(name="chair", file="data/assets/chair/urdf/chair.urdf",
@@ -12,65 +14,14 @@ Example:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import isfinite, isclose
+from math import isfinite
 from pathlib import Path
 from typing import Literal
 
-
-@dataclass(frozen=True, slots=True)
-class Pose:
-    position: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    quaternion: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
-
-    def __post_init__(self):
-        if len(self.position) != 3 or not all(isfinite(x) for x in self.position):
-            raise ValueError("Pose.position must contain three finite values")
-        if len(self.quaternion) != 4 or not all(isfinite(x) for x in self.quaternion):
-            raise ValueError("Pose.quaternion must contain four finite WXYZ values")
-        if not isclose(sum(x*x for x in self.quaternion), 1.0, abs_tol=1e-5):
-            raise ValueError("Pose.quaternion must have unit length")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class AssetConfig:
-    name: str
-    file: str | Path | None = None
-    morph: Literal["urdf", "mesh"] = "urdf"
-    pose: Pose = field(default_factory=Pose)
-    fixed: bool = False
-    scale: float = 1.0
-    collision: bool = True
-    visualization: bool = True
-    merge_fixed_links: bool = False
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RobotConfig(AssetConfig):
-    joint_names: tuple[str, ...] = ()        # empty = all scalar joints in model order
-    initial_joint_positions: tuple[float, ...] = ()
-    kp: float | tuple[float, ...] = 100.0
-    kd: float | tuple[float, ...] = 2.0
-    force_limit: float | tuple[float, ...] | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RoomConfig(AssetConfig):
-    name: str = "room"
-    morph: Literal["urdf", "mesh"] = "mesh"
-    fixed: bool = True
-    gaussian_file: str | Path | None = None  # metadata for a future GS renderer
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class CameraConfig:
-    name: str
-    position: tuple[float, float, float] = (2.2, -2.2, 1.55)
-    look_at: tuple[float, float, float] = (0.0, 0.0, 0.9)
-    up: tuple[float, float, float] = (0.0, 0.0, 1.0)
-    width: int = 640
-    height: int = 480
-    fov: float = 50.0
-    env_index: int = 0
+from .assets import AssetConfig
+from .camera import CameraConfig
+from .robot import RobotConfig
+from .room import RoomConfig
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

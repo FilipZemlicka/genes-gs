@@ -40,6 +40,11 @@ class JointState:
             quaternion=self._links.quaternion.index_select(1, ids),
             linear_velocity=self._links.linear_velocity.index_select(1, ids),
             angular_velocity=self._links.angular_velocity.index_select(1, ids),
+            parent_names=(tuple(self._links.parent_names[self._links.names.index(name)]
+                                for name in self.child_link_names) if self._links.parent_names else ()),
+            center_of_mass=(self._links.center_of_mass.index_select(1, ids)
+                            if self._links.center_of_mass is not None else None),
+            mass=self._links.mass.index_select(-1, ids) if self._links.mass is not None else None,
         )
 
 
@@ -50,6 +55,9 @@ class LinkState:
     quaternion: torch.Tensor               # [N, L, 4], WXYZ
     linear_velocity: torch.Tensor | None = None   # [N, L, 3], m/s at exported origin
     angular_velocity: torch.Tensor | None = None  # [N, L, 3], rad/s
+    parent_names: tuple[str | None, ...] = ()  # model topology, None for roots
+    center_of_mass: torch.Tensor | None = None  # [N, L, 3], same axes as position
+    mass: torch.Tensor | None = None            # [N, L] or [L], kg
 
     def __post_init__(self):
         # Manually constructed static states can omit velocities. Genesis always

@@ -22,6 +22,9 @@ class StageResetCurriculum:
         self.banks = [None] * scenario.num_stages
         self.sizes = [0] * scenario.num_stages
         self.pointers = [0] * scenario.num_stages
+        self.recorded_counts = [0] * scenario.num_stages
+        self.disk_saved_counts = [0] * scenario.num_stages
+        self.disk_loaded_counts = [0] * scenario.num_stages
         self.directory = scenario.resolve_path(scenario.snapshot_directory)
         # Deliberately independent of num_envs: snapshots can cross batch sizes.
         self.signature = {
@@ -73,12 +76,14 @@ class StageResetCurriculum:
             for key,value in incoming.items():
                 bank[key].copy_(value[-capacity:].detach())
             self.sizes[stage], self.pointers[stage] = capacity, 0
-            return
-        slots = (torch.arange(count,device="cpu")+self.pointers[stage]) % capacity
-        for key,value in incoming.items():
-            bank[key].index_copy_(0,slots,value.detach())
-        self.sizes[stage] = min(capacity,self.sizes[stage]+count)
-        self.pointers[stage] = (self.pointers[stage]+count) % capacity
+        else:
+            slots = (torch.arange(count,device="cpu")+self.pointers[stage]) % capacity
+            for key,value in incoming.items():
+                bank[key].index_copy_(0,slots,value.detach())
+            self.sizes[stage] = min(capacity,self.sizes[stage]+count)
+            self.pointers[stage] = (self.pointers[stage]+count) % capacity
+        if persist:
+            self.recorded_counts[stage] += count
 
     def _save_disk(self, stage, snapshot):
         probability = self.scenario.disk_save_probability
@@ -97,6 +102,7 @@ class StageResetCurriculum:
         try:
             torch.save(payload, temporary)
             temporary.replace(target)  # publish complete files only
+            self.disk_saved_counts[stage] += ids.numel()
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -121,7 +127,9 @@ class StageResetCurriculum:
                     raise ValueError(f"Invalid curriculum snapshot tensors: {path}")
                 selected = {key: value[-remaining:] for key,value in tensors.items()}
                 self.record(stage, selected, persist=False)
-                remaining -= len(next(iter(selected.values())))
+                count = len(next(iter(selected.values())))
+                self.disk_loaded_counts[stage] += count
+                remaining -= count
 
     def sample_stages(self, count):
         stages = torch.zeros(count,dtype=torch.long,device=self.device)

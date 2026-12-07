@@ -1,0 +1,92 @@
+task: chairman
+debug: false
+debug_actions:
+  command: [0.8, 0.0, 0.0]  # vx, vy [m/s], yaw_rate [rad/s], robot frame
+  joint_positions: {}       # named upper-body joints [rad]; remaining joints use initial pose
+output_directory: outputs/chairman_skrl
+environment:
+  backend: cuda
+  num_envs: 6000
+  headless: true
+  free_base: true
+  seed: 1
+
+  dt: 0.005
+
+  decimation: 4
+
+
+  env_spacing:
+  - 3.0
+  - 3.0
+  robot_position:
+  - 0.0
+  - 0.0
+  - 0.8
+  chair_position:
+  - 0.9
+  - 0.0
+  - 0.03
+  motion_checkpoint: data/robot/g1/policies/motion.pt
+  stage_time_limits:
+  - 16
+  - 8
+  - 6
+  - 16
+  - 4
+  - 4
+  reset_curriculum: true
+  snapshot_probability: 0.1
+  snapshot_capacity: 600
+  stage0_reset_probability: 0.2
+  enable_disk_load: false
+  enable_disk_save: false
+  disk_save_probability: 0.01
+  snapshot_directory: outputs/snapshots/chairman_skrl
+training:
+  model_name: g1_skrl_ippo
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  tensorboard: true
+  checkpoint: null
+evaluation:
+  model_directory: outputs/chairman_skrl/REPLACE_WITH_TRAINING_RUN
+  checkpoint_pattern: checkpoint_*.pt
+  episodes: 64
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum
+  seed: 1
+  output_directory: null
+video:
+  checkpoint: checkpoint_000000102400.pt
+  output: null
+  view: third_person
+  seconds: 20.0
+  stop_on_done: true
+  fps: 25
+  width: 640
+  height: 480
+  fov: 60.0
+  third_person:
+    position:
+    - 2.6
+    - -3.0
+    - 1.9
+    look_at:
+    - 0.45
+    - 0.0
+    - 0.8
+  robot:
+    link: head_link
+    position_offset:
+    - 0.12
+    - 0.0
+    - 0.5
+    look_at_offset:
+    - 1.12
+    - 0.0
+    - 0.25
+extends:
+- chairman_skrl/policy.yaml

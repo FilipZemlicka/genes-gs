@@ -21,8 +21,8 @@ import shutil
 
 import torch
 
-from core import AssetConfig, CameraConfig, Pose, RobotConfig, Scenario
-from data.robot.g1.spec import G1_JOINT_NAMES, LEG_DEFAULTS, actuator_parameters
+from core import AssetConfig, CameraConfig, Pose, Scenario
+from configs.g1 import G1_CONFIG, make_g1_config
 from env.chairman_env import ChairmanEnv
 from utils.video import FFmpegVideoWriter
 from utils.walk import DEFAULT_CHECKPOINT
@@ -33,14 +33,11 @@ ROOT = Path(__file__).resolve().parent
 
 
 def make_scenario(args) -> Scenario:
-    kp, kd, effort = actuator_parameters(torch.device("cpu"))
     return Scenario(
-        robot=RobotConfig(
-            name="g1", file=getattr(args,"robot_urdf","data/robot/g1/urdf/g1_mygym.urdf"),
-            pose=Pose(position=tuple(getattr(args,"robot_position",(0.,0.,0.8)))), fixed=not args.free_base,
-            joint_names=G1_JOINT_NAMES,
-            initial_joint_positions=LEG_DEFAULTS + (0.,)*31,
-            kp=tuple(kp.tolist()), kd=tuple(kd.tolist()), force_limit=tuple(effort.tolist()),
+        robot=make_g1_config(
+            urdf_file=getattr(args, "robot_urdf", G1_CONFIG.urdf_file),
+            pose=Pose(position=tuple(getattr(args, "robot_position", G1_CONFIG.pose.position))),
+            fixed=not args.free_base,
         ),
         assets=(AssetConfig(
             name="chair", file=getattr(args,"chair_urdf","data/assets/chair/urdf/chair.urdf"), fixed=True,
@@ -76,6 +73,7 @@ def run(args):
         from policy.ppo.multi_ppo import MultiPPO, load_policy_config, observation_fields
         policy_config = load_policy_config(args.policy_config)
         env_options["observation_fields"] = observation_fields(policy_config)
+        env_options["reward_config"] = policy_config
     checkpoint = args.motion_checkpoint.expanduser()
     if not checkpoint.is_absolute():
         checkpoint = ROOT / checkpoint
@@ -86,7 +84,7 @@ def run(args):
             policy.load(args.policy_checkpoint, training=False)
         if policy is not None:
             print("Six PPO policies: inference only; " + ("checkpoint loaded" if args.policy_checkpoint else "untrained weights"), flush=True)
-        obs = env.reset()
+        obs, _ = env.reset()
         print(f"Observation: {tuple(obs.shape)}; per-world space: {env.observation_space.shape}")
         print(f"Action: {env.action_space.shape} = 31 upper-body angles + vx, vy, yaw_rate", flush=True)
 
@@ -113,7 +111,7 @@ def run(args):
                 actions[:, :31] = center + args.amplitude*random[:, :31]
                 actions[:, 31:] = random[:, 31:]*torch.tensor([0.15, 0.05, 0.15], device=env.device)
 
-            obs = env.step(actions)
+            obs, _ = env.step(actions)
             if writer is not None and step % frame_interval == 0:
                 camera = env.get_state(render_cameras=True).cameras["overview"]
                 writer.add(camera.rgb.numpy())

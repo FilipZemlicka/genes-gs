@@ -10,6 +10,7 @@ class RewardHistory:
         self.generation = None
 
     def prepare(self, state, generation=None):
+        changed = None
         if self.stage is not None:
             changed = (state.stage != self.stage) | (state.stage_elapsed < self.elapsed)
             if generation is not None and self.generation is not None:
@@ -20,6 +21,19 @@ class RewardHistory:
         self.stage = state.stage.clone()
         self.elapsed = state.stage_elapsed.clone()
         self.generation = generation.clone() if generation is not None else None
+        return changed
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            self.values.clear()
+            self.stage = self.elapsed = self.generation = None
+        else:
+            for value in self.values.values():
+                if isinstance(env_ids, torch.Tensor) and env_ids.dtype == torch.bool:
+                    mask = env_ids.reshape((-1,) + (1,) * (value.ndim - 1))
+                    value.masked_fill_(mask, float('nan'))
+                else:
+                    value[env_ids] = float('nan')
 
     def previous(self, key, current, active):
         if key not in self.values:

@@ -88,11 +88,11 @@ from env.chairman_env import ChairmanEnv
 from policy.ppo.multi_ppo import MultiPPO, load_policy_config, observation_fields
 
 cfg = load_policy_config("chairman/policies/ppo")
-with ChairmanEnv(scenario, observation_fields=observation_fields(cfg)) as env:
+with ChairmanEnv(scenario, observation_fields=observation_fields(cfg), reward_config=cfg) as env:
     policy = MultiPPO(env, cfg)
-    obs = env.reset()
+    obs, rewards = env.reset()
     actions, rollout_data = policy.act(obs)
-    obs = env.step(actions)
+    obs, rewards = env.step(actions)
     # Pro vyhodnocení: policy.act(obs, deterministic=True)
 ```
 
@@ -103,27 +103,26 @@ politika pak dostává pouze svůj předpočítaný výběr. Jsou podporované i
 Pro učení je připravený skutečný sběr rolloutů, GAE a PPO update:
 
 ```python
-# compute_rewards(env) musí vracet tensor [N] společný všem politikám,
-# nebo slovník se šesti jmény politik a šesti tensory [N].
-batch = policy.collect(env, reward_fn=compute_rewards, rollout_steps=32)
+batch = policy.collect(env, rollout_steps=32)  # odměny z env.step()
 metrics = policy.update(batch)
 policy.save("outputs/policy.pt")
 policy.load("outputs/policy.pt", training=True)  # také optimizery a počet updatů
 ```
 
-Reward funkce se volá po `env.step()`. Po auto-resetu už `env.state` obsahuje
-novou scénu, proto terminální odměnu určuj z `env.last_step_info`, například
-`task_success`, `term` a `terminal_observation`, nebo z výsledků task hooků.
+RewardManager vlastní a volá prostředí. `env.step()` vrací `(obs, rewards)`,
+kde každé jméno politiky ve slovníku `rewards` odpovídá tensoru `[N]`.
+Po auto-resetu už `env.state` obsahuje novou scénu; odměna byla vyhodnocena
+z uchovaného dokončeného kroku.
 Timeouty bootstrapují z terminálního pozorování; fyzická selhání a finální úspěch
 nebootstrapují. GAE nikdy nepřechází přes reset do další epizody.
 
-Bez explicitní `reward_fn` použije `collect()` obecný `utils/rewards.py:RewardManager`.
-Funkce, výchozí váhy a stages načte z tasku; `reward_terms` a
+`collect()` přebírá hotové odměny z prostředí. Třídy, výchozí váhy a stages
+načítá prostředí z tasku; `reward_terms` a
 `policies.<name>.rewards` v YAML slouží jako volitelné overrides.
-Reward funkce a jejich výchozí per-policy váhy jsou implementované v
+Reward třídy a jejich výchozí per-policy váhy jsou implementované v
 [task/chairman/rewards.py](../../task/chairman/rewards.py). RewardManager používá
 stav, akce i stages dokončeného kroku před resetem. Vlastní `reward_fn` má
-přednost před konfigurací; může číst `last_step_info["reward_state"]`,
+přednost při sběru rolloutů; může číst `last_step_info["reward_state"]`,
 `last_step_info["actions"]` a `last_step_info["previous_actions"]`.
 
 Checkpoint obsahuje váhy, konfiguraci, rozložení vstupů/výstupů,

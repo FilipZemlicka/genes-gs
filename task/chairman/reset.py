@@ -15,7 +15,6 @@ from dataclasses import replace
 import torch
 from core.state import AssetState, SceneState
 
-
 def _allocate_entity(source: AssetState):
     return replace(
         source,
@@ -70,12 +69,20 @@ def _copy_entity(source, target):
     target.joints.velocity.zero_()
 
 
+STAGE0_ROBOT_X_RANGE = (-4.0, -2.0)
+STAGE0_ROBOT_Y_RANGE = (-1.2, 1.2)
+STAGE0_CHAIR_X_RANGE = (0.5, 1.0)
+STAGE0_CHAIR_Y_RANGE = (-0.2, 0.2)
+STAGE0_CHAIR_ROT_RANGE = (1.27, 1.87)
+
+
 @torch.no_grad()
 def init_stage0(initial_state: SceneState, *, out: SceneState | None = None) -> SceneState:
     """Return stage-0 target poses for the whole parallel batch.
 
-    The initial distribution currently equals the supplied initial pose, with
-    all velocities zero. No simulator calls, per-env loops or CPU transfers.
+    Robot/chair XY positions and chair yaw are sampled from STAGE0_* ranges;
+    other poses/joints start from the supplied template, with zero velocities.
+    No simulator calls, per-env loops or CPU transfers.
     Objects/asset types may be iterated over; each tensor operation covers all N
     environments. Passing out avoids allocating reset tensors on repeated calls.
 
@@ -117,6 +124,22 @@ def init_stage0(initial_state: SceneState, *, out: SceneState | None = None) -> 
     # targets.robot.position[:, 0].uniform_(-0.1, 0.1)  # example future randomization
     # targets.robot.joints.position[:, joint_index] = desired_joint_angle
     # if targets.room is not None: targets.room.position[:, 0] = room_x
+
+    chair = targets.assets["chair"]
+    chair.position[:, 0].uniform_(*STAGE0_CHAIR_X_RANGE)
+    chair.position[:, 1].uniform_(*STAGE0_CHAIR_Y_RANGE)
+    chair.position[:, 2] = 0.0
+    # Rotation around Z in radians -> normalized WXYZ quaternion. Use the W
+    # buffer as temporary storage to avoid allocating another [num_envs] tensor.
+    chair.quaternion.zero_()
+    half_yaw = chair.quaternion[:, 0]
+    half_yaw.uniform_(*STAGE0_CHAIR_ROT_RANGE).mul_(0.5)
+    torch.sin(half_yaw, out=chair.quaternion[:, 3])
+    half_yaw.cos_()
+
+    targets.robot.position[:, 0].uniform_(*STAGE0_ROBOT_X_RANGE)
+    targets.robot.position[:, 1].uniform_(*STAGE0_ROBOT_Y_RANGE)
+    targets.robot.position[:, 2] = 0.8
 
     targets.step_count = 0
     targets.simulation_time = 0.0

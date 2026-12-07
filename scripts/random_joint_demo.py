@@ -22,22 +22,15 @@ sys.path.insert(0, str(ROOT))
 import numpy as np
 import torch
 
-from core import AssetConfig, CameraConfig, Pose, RobotConfig, Scenario
-from data.robot.g1.spec import G1_JOINT_NAMES, LEG_DEFAULTS, actuator_parameters, read_joint_limits
+from core import AssetConfig, CameraConfig, Pose, Scenario
+from configs.g1 import G1_CONFIG, make_g1_config
 from utils.modules import integration
 from utils.video import FFmpegVideoWriter
 
 
 def make_scenario(args) -> Scenario:
-    kp, kd, effort = actuator_parameters(torch.device("cpu"))
     return Scenario(
-        robot=RobotConfig(
-            name="g1", file="data/robot/g1/urdf/g1_mygym.urdf",
-            pose=Pose(position=(0.0, 0.0, 0.8)), fixed=not args.free_base,
-            joint_names=G1_JOINT_NAMES,
-            initial_joint_positions=LEG_DEFAULTS + (0.0,) * 31,
-            kp=tuple(kp.tolist()), kd=tuple(kd.tolist()), force_limit=tuple(effort.tolist()),
-        ),
+        robot=make_g1_config(fixed=not args.free_base),
         assets=(AssetConfig(
             name="chair", file="data/assets/chair/urdf/chair.urdf",
             pose=Pose(position=(0.9, 0.0, 0.03)), fixed=True,
@@ -61,7 +54,9 @@ def run(args) -> Path:
         output = ROOT / output
     output = output.resolve()
     scenario = make_scenario(args)
-    lower, upper = read_joint_limits(scenario.resolve_path(scenario.robot.file))
+    robot = scenario.robot
+    lower = robot.joint_values(robot.joint_lower_limits, robot.joint_names, "joint_lower_limits")
+    upper = robot.joint_values(robot.joint_upper_limits, robot.joint_names, "joint_upper_limits")
     Genesis = integration("genesis/genesis.py").Genesis
 
     with Genesis(scenario) as sim:

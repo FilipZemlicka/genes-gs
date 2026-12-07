@@ -41,7 +41,30 @@ def reward_scene():
             quat[:,names.index(name)]=state.robot.links.quaternion[:,i]
     state.robot.links=LinkState(names,pos,quat)
     state.stage=torch.arange(12)%6
+    attach_reference_inertials(state,path)
     return state,path
+
+
+def attach_reference_inertials(state, path):
+    """Test-only adapter for the old URDF-based numeric reference snapshots."""
+    root=ET.parse(path).getroot()
+    links=state.robot.links
+    parents={joint.find('child').attrib['link']: joint.find('parent').attrib['link']
+             for joint in root.findall('joint')}
+    descriptions={link.attrib['name']:link for link in root.findall('link')}
+    masses,offsets=[],[]
+    for name in links.names:
+        inertial=descriptions[name].find('inertial')
+        masses.append(float(inertial.find('mass').attrib['value']) if inertial is not None else 0.)
+        origin=inertial.find('origin') if inertial is not None else None
+        offsets.append(tuple(float(x) for x in origin.attrib.get('xyz','0 0 0').split())
+                       if origin is not None else (0.,0.,0.))
+    q=torch.nn.functional.normalize(links.quaternion,dim=-1)
+    offset=links.position.new_tensor(offsets).expand_as(links.position)
+    cross=2*torch.linalg.cross(q[...,1:],offset,dim=-1)
+    links.center_of_mass=links.position+offset+q[...,:1]*cross+torch.linalg.cross(q[...,1:],cross,dim=-1)
+    links.mass=links.position.new_tensor(masses)
+    links.parent_names=tuple(parents.get(name) for name in links.names)
 
 
 def test_all_64_original_reward_formulas_match_reference_sequences():
@@ -58,6 +81,7 @@ def test_all_64_original_reward_formulas_match_reference_sequences():
         state.assets['chair'].links.linear_velocity[:]=torch.tensor([-.2,0,0])
         for name in ('endeffector','left_endeffector'):
             state.robot.links.position[:,state.robot.links.names.index(name),0]+=.001
+        attach_reference_inertials(state,path)
         checks={'term':torch.arange(12)%4==0,'success':torch.arange(12)%3==0,
                 'robot_urdf':path,'reward_generation':torch.zeros(12,dtype=torch.long)}
         actions=torch.zeros(12,34)
@@ -120,8 +144,8 @@ def test_release_closing_signals_completion_failure_and_local_action_groups():
     state=replace(state,stage=torch.zeros_like(state.stage))
     current=actions.clone()
     current[:,-3:]=1.
-    assert rewards.right_arm_action_delta(RewardContext(state,current,actions,{})).eq(0).all()
-    assert rewards.walking_action_delta(RewardContext(state,current,actions,{})).eq(1).all()
+    assert rewards.PolicyDeltaAction_right_arm()(RewardContext(state,current,actions,{})).eq(0).all()
+    assert rewards.PolicyDeltaAction_walking()(RewardContext(state,current,actions,{})).eq(1).all()
 
 
 def test_contact_rewards_require_real_pair_forces_and_ignore_other_pairs():
@@ -135,16 +159,16 @@ def test_contact_rewards_require_real_pair_forces_and_ignore_other_pairs():
     state.robot.contacts=contact
     actions=torch.zeros(2,34)
     ctx=RewardContext(state,actions,actions,{})
-    assert torch.allclose(rewards.grasp_force(ctx),torch.tensor([11/12,1/12]),atol=1.e-6)
-    assert rewards.left_grasp_force(ctx).tolist()==[1.,0.]
-    assert rewards.right_grasp_force(ctx).tolist()==[1.,0.]
-    assert torch.allclose(rewards.maintain_grasp(ctx),torch.tensor([-1/12,-1/6]),atol=1.e-6)
+    assert torch.allclose(rewards.GraspForceReward()(ctx),torch.tensor([11/12,1/12]),atol=1.e-6)
+    assert rewards.LeftGraspForceReward()(ctx).tolist()==[1.,0.]
+    assert rewards.RightGraspForceReward()(ctx).tolist()==[1.,0.]
+    assert torch.allclose(rewards.MaintainAnyGraspReward()(ctx),torch.tensor([-1/12,-1/6]),atol=1.e-6)
     # Swapping the two participants preserves the magnitude-based reward.
     state.robot.contacts=replace(contact,link_a=b,link_b=a)
-    assert torch.allclose(rewards.grasp_force(RewardContext(state,actions,actions,{})),torch.tensor([11/12,1/12]),atol=1.e-6)
+    assert torch.allclose(rewards.GraspForceReward()(RewardContext(state,actions,actions,{})),torch.tensor([11/12,1/12]),atol=1.e-6)
     # A force against the floor is never a chair grasp.
     state.robot.contacts=replace(contact,link_b=torch.full_like(b,999))
-    assert rewards.grasp_force(RewardContext(state,actions,actions,{})).eq(0).all()
+    assert rewards.GraspForceReward()(RewardContext(state,actions,actions,{})).eq(0).all()
 
 
 def test_contacts_are_lazily_cached_and_only_enabled_by_used_terms():
@@ -159,10 +183,12 @@ def test_contacts_are_lazily_cached_and_only_enabled_by_used_terms():
     sim.get_state(include_contacts=True)
     sim._read_contacts.assert_called_once()
     env,cfg=make_env()
-    assert not MultiPPO(env,cfg).reward_manager.requires_contacts
+    MultiPPO(env,cfg)
+    assert not env.reward_manager.requires_contacts
     cfg['policies']['right_fingers']['rewards']={'RightGraspForceReward':1.}
+    env.configure_rewards(cfg)
     policy=MultiPPO(env,cfg)
-    assert env.include_contacts and policy.reward_manager.requires_contacts
+    assert env.include_contacts and env.reward_manager.requires_contacts
 
 
 def test_generation_preserves_terminal_reward_then_clears_history_on_next_episode():
@@ -172,14 +198,14 @@ def test_generation_preserves_terminal_reward_then_clears_history_on_next_episod
     env.reset()
     generation=env.reset_generation.clone()
     env.step(torch.zeros(2,34))
-    first=policy.reward_manager(env)
+    first=env.reward_manager(env)
     assert env.last_step_info['reward_generation'].equal(generation)
     assert env.reset_generation.equal(generation+1)
-    assert policy.reward_manager(env) is first
-    assert policy.reward_manager.last_components['TerminationCfg'].eq(1).all()
+    assert env.reward_manager(env) is first
+    assert env.reward_manager.last_components['TerminationCfg'].eq(1).all()
     env.step(torch.zeros(2,34))
-    policy.reward_manager(env)
-    assert policy.reward_manager.memory.generation.equal(generation+1)
+    env.reward_manager(env)
+    assert env.reward_manager.memory.generation.equal(generation+1)
 
 
 def test_real_reward_ppo_update_and_optional_contact_feedback(request):
@@ -206,6 +232,7 @@ def test_real_reward_ppo_update_and_optional_contact_feedback(request):
         assert all(torch.isfinite(torch.tensor(m['loss'])) for m in metrics.values())
         contact_cfg=deepcopy(cfg)
         contact_cfg['policies']['right_fingers']['rewards']={'RightGraspForceReward':1.}
+        env.configure_rewards(contact_cfg)
         contact_policy=MultiPPO(env,contact_cfg)
         env.step(torch.zeros(2,34,device=env.device))
         state=env.last_step_info['reward_state']
@@ -213,7 +240,7 @@ def test_real_reward_ppo_update_and_optional_contact_feedback(request):
         assert state.robot.contacts.link_a.shape[0]==2
         assert state.robot.contacts.force.shape[-1]==3
         assert spy.call_count==1
-        result=contact_policy.reward_manager(env)
+        result=env.reward_manager(env)
         assert all(torch.isfinite(value).all() for value in result.values())
         env.sim.get_state(include_contacts=True)
         assert spy.call_count==1
@@ -241,6 +268,7 @@ def test_joint_target_rate_penalty_uses_reset_targets_instead_of_zero_action_his
     for item in cfg['policies'].values():
         item['rewards']={}
     cfg['policies']['waist']['rewards']={'DeltaActionRateCfg':1.}
+    env.configure_rewards(cfg)
     policy=MultiPPO(env,cfg)
     scene=deepcopy(env.state)
     joint=scene.robot.joints.names.index('waist_yaw_joint')
@@ -249,10 +277,10 @@ def test_joint_target_rate_penalty_uses_reset_targets_instead_of_zero_action_his
     action=torch.zeros(2,34)
     action[:,0]=.3
     env.step(action)
-    assert policy.reward_manager(env)['waist'].eq(0).all()
+    assert env.reward_manager(env)['waist'].eq(0).all()
     action[:,0]=.4
     env.step(action)
-    result=policy.reward_manager(env)['waist']
+    result=env.reward_manager(env)['waist']
     assert torch.allclose(result,torch.full((2,),.1/17/.35),atol=1.e-6)
 
 
@@ -263,15 +291,15 @@ def test_default_weights_match_original_separate_policy_config():
 
 
 @pytest.mark.parametrize('function,params',[
-    (rewards.waist_posture,{'sigma':0}),
-    (rewards.approach_chair,{'slowdown_distance':0}),
-    (rewards.approach_chair,{'progress_weight':1.1}),
-    (rewards.bilateral_hand_orientation,{'error_scale':0}),
-    (rewards.grasp_right,{'error_scale':0}),
-    (rewards.upper_body_pose_retention,{'position_scale':0}),
+    (rewards.CenteredUpperBodyCOMReward,{'sigma':0}),
+    (rewards.ApproachAndStandReward,{'slowdown_distance':0}),
+    (rewards.ApproachAndStandReward,{'progress_weight':1.1}),
+    (rewards.Stage1HandOrientationReward,{'error_scale':0}),
+    (rewards.RightStage2FingerJointPositionReward,{'error_scale':0}),
+    (rewards.Stage2UpperBodyPoseRetentionReward,{'position_scale':0}),
 ])
 def test_invalid_physical_reward_scales_are_rejected(function,params):
     state,_=reward_scene()
     context=RewardContext(state,torch.zeros(12,34),torch.zeros(12,34),{})
     with pytest.raises(ValueError):
-        function(context,**params)
+        function(**params)(context)

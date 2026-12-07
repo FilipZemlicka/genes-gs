@@ -44,7 +44,7 @@ def evaluate_checkpoint(env, policy, settings, checkpoint, x_step):
     count = min(settings["episodes"], env.num_envs)
     if count != settings["episodes"]:
         print(f"Evaluation episodes capped at num_envs={count}", flush=True)
-    obs = env.reset(stage0_only=True)
+    obs, _ = env.reset(stage0_only=True)
     initial_xy = chair_xy(env.state).clone()
     n, device = env.num_envs, env.device
     selected = torch.arange(n, device=device) < count
@@ -66,9 +66,8 @@ def evaluate_checkpoint(env, policy, settings, checkpoint, x_step):
         end_stage[ids] = stages[ids]
         actions, _ = policy.act(obs, deterministic=True)
         actions[~running] = 0.
-        obs = env.step(actions)
+        obs, rewards = env.step(actions)
         info = env.last_step_info
-        rewards = policy.reward_manager(env)
         totals[running] += aggregate_rewards(rewards, settings["reward_aggregation"])[running]
         for name, value in rewards.items():
             per_policy[name][running] += value[running]

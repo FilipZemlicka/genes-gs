@@ -1,4 +1,5 @@
 """Config-driven training, checkpoint evaluation and a single-world video."""
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
@@ -16,6 +17,7 @@ from core import CameraConfig
 from policy.ppo.multi_ppo import MultiPPO, load_policy_config, observation_fields
 from utils.config import ROOT, read_yaml_config
 from utils.evaluation import discover_checkpoints, evaluate_checkpoint, write_evaluation
+from utils.tensorboard import TrainingTensorBoard
 from utils.video import FFmpegVideoWriter, update_evaluation_camera
 
 
@@ -61,6 +63,8 @@ def load_run_config(name, overrides=()):
         for key in keys:
             if type(cfg[section][key]) is not bool:
                 raise ValueError(f"{section}.{key} must be boolean")
+    if type(cfg["training"].get("tensorboard", True)) is not bool:
+        raise ValueError("training.tensorboard must be boolean")
     # Video always uses one world, even if the user inherited a larger training batch.
     if cfg["mode"] == "eval_video":
         cfg["environment"]["num_envs"] = 1
@@ -114,11 +118,12 @@ def run_experiment(cfg, *, env_factory=None):
             policy_cfg = checkpoint_policy_config(checkpoint)
     scenario = make_run_scenario(cfg)
     options = dict(observation_fields=observation_fields(policy_cfg),
+                   reward_config=policy_cfg,
                    decimation=cfg["environment"]["decimation"],
                    motion_checkpoint=project_path(cfg["environment"]["motion_checkpoint"]))
     if mode == "eval_video":
         options["auto_reset"] = not cfg["video"]["stop_on_done"]
-    with env_factory(scenario,**options) as env:
+    with env_factory(scenario,**options) as env, ExitStack() as stack:
         policy = MultiPPO(env,policy_cfg)
         if mode == "train":
             output = project_path(cfg["output_directory"])/f"{cfg['training']['model_name']}_{stamp()}"
@@ -134,10 +139,18 @@ def run_experiment(cfg, *, env_factory=None):
                 policy.save(path)
                 return path
             save()
+            monitor = (stack.enter_context(TrainingTensorBoard(output / "tensorboard", env))
+                       if cfg["training"].get("tensorboard", True) else None)
             print(f"Training output: {output}",flush=True)
             for _ in range(cfg["training"]["iterations"]):
-                rollout = policy.collect(env,rollout_steps=cfg["training"]["rollout_steps"])
-                metrics = policy.update(rollout)
+                diagnostics = {} if monitor else None
+                if monitor:
+                    monitor.begin_iteration()
+                rollout = policy.collect(env, rollout_steps=cfg["training"]["rollout_steps"],
+                                         on_step=monitor.observe_step if monitor else None)
+                metrics = policy.update(rollout, diagnostics=diagnostics)
+                if monitor:
+                    monitor.write(policy.updates, policy.env_steps, metrics, diagnostics)
                 record = dict(update=policy.updates,env_steps=policy.env_steps,policies=metrics)
                 with (output/"metrics.jsonl").open("a") as handle:
                     handle.write(json.dumps(record)+"\n")
@@ -222,7 +235,7 @@ def run_legacy_experiment(cfg, *, env_factory=None):
 
 @torch.no_grad()
 def record_video(env, policy, settings, output):
-    obs = env.reset(stage0_only=True)
+    obs, _ = env.reset(stage0_only=True)
     steps = max(1,ceil(settings["seconds"]/env.control_dt))
     # Schedule frames by simulation time. At 20 Hz, e.g. 25 FPS cannot be
     # represented by an integer number of control steps between frames.
@@ -236,7 +249,7 @@ def record_video(env, policy, settings, output):
         writer.add(frame())
         for step in range(steps):
             actions, _ = policy.act(obs,deterministic=True)
-            obs = env.step(actions)
+            obs, _ = env.step(actions)
             done = bool(env.last_step_info["done"][0])
             elapsed = (step+1)*env.control_dt
             end_frame = min(total_frames, int((elapsed+1e-9)*settings["fps"])+1)

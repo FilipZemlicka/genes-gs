@@ -7,6 +7,7 @@ import json
 import pytest
 import torch
 import yaml
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from core import LinkState
 from env.chairman_env import ChairmanEnv
@@ -22,8 +23,10 @@ def factory(scenario, **kwargs):
     for state in (sim.state,sim.initial):
         links = state.robot.links
         links.names += ("left_hand_palm_link",)
-        links.position = torch.cat((links.position,links.position),dim=1)
-        links.quaternion = torch.cat((links.quaternion,links.quaternion),dim=1)
+        links.position = torch.cat((links.position,links.position[:, :1]),dim=1)
+        links.quaternion = torch.cat((links.quaternion,links.quaternion[:, :1]),dim=1)
+        links.linear_velocity = torch.cat((links.linear_velocity,links.linear_velocity[:, :1]),dim=1)
+        links.angular_velocity = torch.cat((links.angular_velocity,links.angular_velocity[:, :1]),dim=1)
     kwargs.pop('motion_checkpoint')
     return ChairmanEnv(scenario,simulation=sim,walker=FakeWalker(),**kwargs)
 
@@ -41,13 +44,13 @@ def test_video_duration_across_episode_termination(monkeypatch,capsys,stop_on_do
     monkeypatch.setattr(experiment,'FFmpegVideoWriter',Writer)
     monkeypatch.setattr(experiment,'update_evaluation_camera',lambda *args: None)
     env = SimpleNamespace(control_dt=control_dt,steps=0,last_step_info={},
-        reset=lambda **kwargs: torch.zeros(1,1),
+        reset=lambda **kwargs: (torch.zeros(1,1), {'waist': torch.zeros(1)}),
         sim=SimpleNamespace(get_camera_state=lambda *args,**kwargs:
                             SimpleNamespace(rgb=torch.zeros(2,2,3,dtype=torch.uint8))))
     def step(actions):
         env.steps += 1
         env.last_step_info={'done':torch.tensor([True])}
-        return torch.zeros(1,1)
+        return torch.zeros(1,1), {'waist': torch.zeros(1)}
     env.step=step
     policy=SimpleNamespace(act=lambda *args,**kwargs: (torch.zeros(1,1),{}))
     settings=dict(fps=fps,seconds=.4,width=2,height=2,stop_on_done=stop_on_done)
@@ -90,6 +93,10 @@ def test_training_resume_and_evaluation_outputs(tmp_path):
         'training.iterations=1','training.rollout_steps=2','training.save_interval=1',
         'environment.stage_time_limits=[0.03,0.03,0.03,0.03,0.03,0.03]'])
     output = run_experiment(cfg,env_factory=factory)
+    events = EventAccumulator(str(output / 'tensorboard')).Reload()
+    assert events.Scalars('stages/stage_0/timeouts')[0].value == 2
+    assert events.Scalars('policies/waist/policy_loss')[0].step == 4
+    assert events.Scalars('performance/fps')[0].value > 0
     checkpoints = discover_checkpoints(output)
     assert [step for step,path in checkpoints]==[0,4]
     first = torch.load(checkpoints[0][1],weights_only=True)
@@ -97,7 +104,9 @@ def test_training_resume_and_evaluation_outputs(tmp_path):
     assert trained['updates']==1 and trained['env_steps']==4
     assert any(not torch.equal(first['model'][key],value) for key,value in trained['model'].items())
     cfg['training']['checkpoint'] = str(checkpoints[1][1])
+    cfg['training']['tensorboard'] = False
     resumed = run_experiment(cfg,env_factory=factory)
+    assert not (resumed / 'tensorboard').exists()
     final = torch.load(discover_checkpoints(resumed)[-1][1],weights_only=True)
     assert final['updates']==2 and final['env_steps']==8
     evaluation = load_run_config('chairman/eval_ppo',[
@@ -125,7 +134,7 @@ def test_exact_terminal_chair_pose_and_each_world_counted_once():
             self.state.assets['chair'].links.names=('base_link',)
             self.state.assets['chair'].links.position.zero_()
             self.t=0
-            return torch.zeros(2,1)
+            return torch.zeros(2,1), {'waist': torch.zeros(2)}
         def step(self,actions):
             self.t+=1
             terminal=deepcopy(self.state)
@@ -134,9 +143,8 @@ def test_exact_terminal_chair_pose_and_each_world_counted_once():
             self.last_step_info=dict(done=done,task_success=torch.tensor([True,False]),reward_state=terminal)
             self.state=deepcopy(terminal)
             self.state.assets['chair'].links.position[done]=0 # emulate auto-reset
-            return torch.zeros(2,1)
-    policy=SimpleNamespace(models={'waist':None},act=lambda obs,**kwargs:(torch.zeros(2,34),{}),
-                           reward_manager=lambda env:{'waist':torch.tensor([1.,2.])})
+            return torch.zeros(2,1), {'waist': torch.tensor([1.,2.])}
+    policy=SimpleNamespace(models={'waist':None},act=lambda obs,**kwargs:(torch.zeros(2,34),{}))
     settings=dict(episodes=2,total_step_cap=5,count_timeouts_as_failures=True,reward_aggregation='sum')
     summary,rows=evaluate_checkpoint(Env(),policy,settings,'checkpoint_10.pt',10)
     assert [r['episode_length'] for r in rows]==[1,2]

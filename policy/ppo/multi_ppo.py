@@ -1,6 +1,5 @@
 """Six independent PPO actors/critics sharing a vector environment's transitions."""
 from copy import deepcopy
-import importlib
 from math import isfinite, log
 from pathlib import Path
 
@@ -8,20 +7,11 @@ import torch
 from torch import nn
 from torch.distributions import Normal
 
-from data.robot.g1.spec import G1_JOINT_NAMES, UPPER_JOINT_NAMES, LEG_JOINT_NAMES
+from policy.layout import ACTION_GROUPS, observation_fields, observation_indices
 from policy.ppo.ppo import compute_gae
 from utils.config import ROOT
-from utils.rewards import RewardManager
 
 
-ACTION_GROUPS = {
-    "right_arm": tuple(n for n in UPPER_JOINT_NAMES if n.startswith("right_") and "hand_" not in n),
-    "right_fingers": tuple(n for n in UPPER_JOINT_NAMES if n.startswith("right_hand_")),
-    "left_arm": tuple(n for n in UPPER_JOINT_NAMES if n.startswith("left_") and "hand_" not in n),
-    "left_fingers": tuple(n for n in UPPER_JOINT_NAMES if n.startswith("left_hand_")),
-    "waist": tuple(n for n in UPPER_JOINT_NAMES if n.startswith("waist_")),
-    "walking": ("vx", "vy", "yaw_rate"),
-}
 DEFAULTS = dict(actor_hidden_dims=[256, 128], critic_hidden_dims=[256, 128],
                 activation="elu", learning_rate=3e-4, initial_std=.5,
                 gamma=.99, gae_lambda=.95, clip_ratio=.2, value_coef=.5,
@@ -39,18 +29,6 @@ def load_policy_config(path="chairman/policies/ppo"):
     with path.open() as handle:
         return yaml.safe_load(handle)
 
-
-def observation_fields(config):
-    """Union needed by ChairmanEnv; each policy then selects its own components."""
-    fields = []
-    for supplied in config["policies"].values():
-        cfg = {**config.get("defaults", {}), **supplied}
-        for key in ("observations", "critic_observations"):
-            for item in cfg.get(key, []):
-                field = item if isinstance(item, str) else item["field"]
-                if field not in fields:
-                    fields.append(field)
-    return tuple(fields)
 
 
 def network(inputs, hidden, outputs, activation):
@@ -129,13 +107,6 @@ class MultiPPO(nn.Module):
         self.signature = {"actions": tuple(env.action_names),
                           "slices": {key: (value.start, value.stop, value.step)
                                      for key, value in env.observation_slices.items()}}
-        self.reward_manager = None
-        if "reward_terms" in config:
-            module = importlib.import_module(f"task.{env.scenario.task_name}.rewards")
-            self.reward_manager = RewardManager(config, env.scenario.num_stages, self.device,
-                                                task_module=module)
-            env.include_contacts = self.reward_manager.requires_contacts
-            env.include_reward_joint_targets = self.reward_manager.requires_joint_targets
 
     @staticmethod
     def _validate(cfg):
@@ -156,33 +127,7 @@ class MultiPPO(nn.Module):
                 raise ValueError(f"{key} must be finite and nonnegative")
 
     def _observation_indices(self, env, owner, fields):
-        if not isinstance(fields, list) or not fields:
-            raise ValueError("observations must be a nonempty list")
-        result = []
-        for item in fields:
-            field = item if isinstance(item, str) else item["field"]
-            if field not in env.observation_slices:
-                raise ValueError(f"{owner}: observation {field!r} is absent from ChairmanEnv.observation_fields")
-            span = env.observation_slices[field]
-            if isinstance(item, str):
-                result.extend(range(span.start, span.stop))
-                continue
-            group = item.get("group", owner)
-            names = LEG_JOINT_NAMES if group == "legs" else ACTION_GROUPS.get(group)
-            if names is None:
-                raise ValueError(f"Unknown observation joint group {group!r}")
-            if field in ("joint_position", "joint_velocity"):
-                order = G1_JOINT_NAMES
-            elif field == "previous_action":
-                order = env.action_names
-            else:
-                raise ValueError("Group selection supports joint_position, joint_velocity, previous_action")
-            if any(n not in order for n in names):
-                raise ValueError(f"{group} is not a joint group for {field}")
-            result.extend(span.start+order.index(n) for n in names)
-        if len(set(result)) != len(result):
-            raise ValueError(f"{owner}: duplicate observation components")
-        return torch.tensor(result, device=self.device, dtype=torch.long)
+        return observation_indices(env, owner, fields)
 
     def _check_obs(self, obs):
         if obs.ndim != 2 or obs.shape[1] != self.obs_dim or obs.device != self.device:
@@ -211,26 +156,25 @@ class MultiPPO(nn.Module):
                 for name, model in self.models.items()}
 
     @torch.no_grad()
-    def collect(self, env, reward_fn=None, rollout_steps=32):
+    def collect(self, env, reward_fn=None, rollout_steps=32, *, on_step=None):
         """Collect on-policy data. reward_fn(env) -> [N] or {policy: [N]}.
 
-        Without a callback, use the task RewardManager configured in YAML.
+        Without a callback, consume rewards returned by the environment.
         Callbacks run after env.step: use last_step_info['reward_state'] for
         completed-step poses, rather than the post-reset env.state.
         """
-        if reward_fn is None:
-            reward_fn = self.reward_manager
-        if reward_fn is None:
-            raise ValueError("Provide reward_fn or configure reward_terms and per-policy rewards")
         if type(rollout_steps) is not int or rollout_steps < 1:
             raise ValueError("rollout_steps must be positive")
         batches = {name: [] for name in self.models}
         obs = env.get_observations()
         for _ in range(rollout_steps):
             action, data = self.act(obs)
-            obs = env.step(action)
+            obs, reward = env.step(action)
+            if on_step is not None:
+                on_step()
             info = env.last_step_info
-            reward = reward_fn(env)
+            if reward_fn is not None:
+                reward = reward_fn(env)
             done = info["done"]
             # Time limits bootstrap; physical failures and final success do not.
             terminated = info.get("terminated", done & ~info["timed_out"])
@@ -248,7 +192,7 @@ class MultiPPO(nn.Module):
         return {name: {key: torch.stack([row[key] for row in rows]) for key in rows[0]}
                 for name, rows in batches.items()}
 
-    def update(self, batches):
+    def update(self, batches, *, diagnostics=None):
         """Optimize each actor/critic using its own GAE and PPO clipping."""
         metrics = {}
         for name, model in self.models.items():
@@ -260,19 +204,31 @@ class MultiPPO(nn.Module):
                 advantage = (advantage-advantage.mean())/advantage.std(unbiased=False).clamp_min(1e-8)
             flat = {key: value.detach().flatten(0, 1) for key, value in batch.items()}
             losses = []
+            batch_diagnostics = []
             for _ in range(cfg["epochs"]):
                 for ids in torch.randperm(len(advantage), device=self.device).split(cfg["minibatch_size"]):
                     dist = model.distribution(flat["obs"][ids])
                     ratio = (model.log_prob(dist, flat["raw"][ids])-flat["logp"][ids]).exp()
                     policy_loss = -torch.minimum(ratio*advantage[ids], ratio.clamp(1-cfg["clip_ratio"], 1+cfg["clip_ratio"])*advantage[ids]).mean()
                     value_loss = (model.value(flat["critic_obs"][ids])-returns[ids]).square().mean()
-                    loss = policy_loss+cfg["value_coef"]*value_loss-cfg["entropy_coef"]*dist.entropy().sum(-1).mean()
+                    entropy = dist.entropy().sum(-1).mean()
+                    loss = policy_loss+cfg["value_coef"]*value_loss-cfg["entropy_coef"]*entropy
                     self.optimizers[name].zero_grad(set_to_none=True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(model.parameters(), cfg["max_grad_norm"])
+                    grad_norm = nn.utils.clip_grad_norm_(model.parameters(), cfg["max_grad_norm"])
                     self.optimizers[name].step()
                     losses.append(float(loss.detach()))
+                    if diagnostics is not None:
+                        with torch.no_grad():
+                            clip_fraction = ((ratio - 1).abs() > cfg["clip_ratio"]).float().mean()
+                            batch_diagnostics.append(torch.stack((policy_loss, value_loss, entropy,
+                                                                   grad_norm, clip_fraction)).detach())
             metrics[name] = {"loss": sum(losses)/len(losses), "reward_mean": float(batch["reward"].mean())}
+            if diagnostics is not None:
+                keys = ("policy_loss", "value_loss", "entropy", "gradient_norm", "clip_fraction")
+                values = torch.stack(batch_diagnostics).mean(dim=0).tolist()
+                diagnostics.update({f"policies/{name}/{key}": value for key, value in zip(keys, values)})
+                diagnostics[f"policies/{name}/learning_rate"] = self.optimizers[name].param_groups[0]["lr"]
         self.updates += 1
         return metrics
 

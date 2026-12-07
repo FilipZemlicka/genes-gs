@@ -2,7 +2,7 @@
 
 Funkce používají společný `SceneState`. `ChairmanEnv.step()` je volá přes
 `utils/checker.py`; automatické resety zajišťuje `utils/reset_curiculum.py`.
-Reward funkce pro šest PPO politik jsou v `rewards.py`; vzorce jsou převedené
+Reward třídy pro šest PPO politik jsou v `rewards.py`; vzorce jsou převedené
 z původního systému a jsou zapojené do tréninku.
 
 ## Checkery
@@ -100,11 +100,14 @@ targets = init_stage0(initial_state)
 targets = init_stage0(initial_state, out=targets)
 ```
 
-Výstup je `SceneState` kompatibilní s `Genesis.reset(scene)`. Zatím se přebírají
-počáteční kořenové polohy/orientace a kloubové polohy ze vzoru. Rychlosti a časové
-čítače se vynulují. V `init_stage0()` je označený blok pro budoucí definici
-vlastních pozic a randomizace; například batched zápis do
-`targets.assets["chair"].position[:, 0]` nastaví X pro celou dávku najednou.
+Výstup je `SceneState` kompatibilní s `Genesis.reset(scene)`. Pozice robota
+a židle v XY se losují nezávisle pro každý env podle konstant `STAGE0_*_RANGE`
+v `reset.py`, výška kořene robota je 0,8 m a židle 0 m. Natočení židle se losuje jako yaw
+v radiánech podle `STAGE0_CHAIR_ROT_RANGE` a převádí se na jednotkový kvaternion
+WXYZ: `(cos(yaw/2), 0, 0, sin(yaw/2))`. Používá se Torch RNG, takže losování
+respektuje nastavený seed a probíhá přímo na zařízení vstupních tensorů.
+Ostatní pózy a kloubové polohy se přebírají ze vzoru, rychlosti a časové čítače
+se vynulují. `Tensor.uniform_()` zapisuje přímo do předalokovaných bufferů.
 
 Funkce nemá Python cyklus přes envy, čtení simulátoru, render ani přenosy na CPU.
 Cyklus přes několik typů objektů nezávisí na počtu paralelních světů. Při použití
@@ -132,7 +135,8 @@ průměrně 0,157 ms, příprava s alokací 0,237 ms.
 ## Rewardy pro jednotlivé politiky
 
 `rewards.py` obsahuje všech **64 konkrétních rewardů** z dodané přílohy jako
-funkce a šest lokálních `PolicyDeltaAction` penalizací. Jména termů odpovídají
+třídy a šest lokálních `PolicyDeltaAction` tříd. Každá má vlastní `__init__`
+a `__call__`. Jména termů odpovídají
 původním třídám, aby se snadno porovnávaly konfigurace. Převzaté jsou i starší
 volitelné varianty; není nutné je všechny zapnout.
 
@@ -147,24 +151,35 @@ politika `direction` se v nové architektuře jmenuje `walking`:
 | Chůze | Přiblížení a zastavení, natočení pánve, couvání s židlí, tah a stabilita u kotvy |
 
 Každá politika navíc dostává svou lokální penalizaci změny akcí. `PulledChairStillnessReward`
-je sdílený všemi šesti. Přesné váhy a stages jsou přímo u funkcí, například:
+je sdílený všemi šesti. Přesné váhy, stages a parametry jsou v konstruktoru:
 
 ```python
-@reward_term(name="RightHandDistanceReward", stages=(1, 2, 3, 4),
-             weights={"right_arm": 1.2})
-def reach_right_hand(ctx, distance_scale=0.20):
-    return torch.exp(-_distance(ctx, "right") / distance_scale)
+class RightHandDistanceReward(RewardTerm):
+    def __init__(self, *, stages=(1, 2, 3, 4), distance_scale=0.20):
+        super().__init__(stages=stages, weights={"right_arm": 1.2})
+        _positive(distance_scale=distance_scale)
+        self.distance_scale = distance_scale
+
+    def __call__(self, ctx: RewardContext):
+        return torch.exp(-_distance(ctx, "right") / self.distance_scale)
 ```
 
-Funkce dostává `RewardContext`: stav dokončeného kroku, aplikované a předchozí
+`__call__` dostává `RewardContext`: stav dokončeného kroku, aplikované a předchozí
 akce, předchozí fyzikální stav a výsledky checkerů. Nečte simulátor a neprovádí
 resety. Výstup je float tensor `[num_envs]` na zařízení simulace; maskování
-stages, váhy a validaci zajišťuje `utils/rewards.py`.
+stages, váhy a validaci zajišťuje `utils/rewards.py`. Parametry se ověřují při
+vytvoření instance, nikoli při každém kroku. Samostatné volání instance vrací
+syrovou hodnotu; stage masku a váhu aplikuje manager.
+
+Manager vytvoří instance při inicializaci. Každou použitou odměnu spočítá jednou
+nad celým batchem a sdílí ji mezi politikami. Vážené součty vznikají jedním
+maticovým násobením v Torch. Smyčky nad envy nejsou potřeba. Indexy, konstantní
+tensory a kontaktní mapování se cachují; kontaktní síly se redukují tensorově.
 
 ### Konfigurace
 
 Výchozí `configs/chairman/policies/ppo.yaml` má `reward_terms: {}`: běžně se
-upravují jen funkce a váhy v tasku. YAML může nastavení přepsat:
+upravují jen třídy a váhy v tasku. YAML může nastavení přepsat:
 
 ```yaml
 reward_terms:
@@ -182,7 +197,18 @@ policies:
 Položka `policies.<name>.rewards` **nahrazuje celý výběr dané politiky**. Její
 vynechání zachová task výchozí váhy, `{}` vypne všechny její rewardy. Nulová
 váha vypne term; `stages: null` znamená všechny stages a `[]` žádnou stage.
-Více konfigurací může používat stejnou funkci s různými parametry a vlastní historií.
+Více konfigurací může používat stejnou třídu s různými parametry a vlastní historií.
+Vlastní název termu se přiřazuje klíčem `class`:
+
+```yaml
+reward_terms:
+  PreciseRightHand:
+    class: RightHandDistanceReward
+    stages: [2, 3]
+    params: {distance_scale: 0.05}
+```
+
+Takový term se zapne uvedením `PreciseRightHand` ve vahách příslušné politiky.
 
 Například `ArmDownReward`, `KeepFingersOpenPenalty`, `MultiPolicyStageCompletionReward`
 a kontaktní odměny byly v původní samostatné konfiguraci nepoužité. Jsou dostupné,
@@ -196,15 +222,35 @@ původní tabulky `(0, 0, 0, 0, 0, 0)`; nejde o zbývající placeholder.
 postup mezi dvěma po sobě jdoucími měřeními. Směr pohybu se nesmí zaměnit za
 pouhou dobrou polohu: couvnutí proti cíli nebo opětovné zavření dává záporný signál.
 `StayNearAnchorReward` a `Stage2UpperBodyPoseRetentionReward` zachovávají referenci
-z počátku příslušné stage. COM používá hmotnosti a lokální inertial offsets
-aktuálního robotího URDF, včetně rotace každého linku.
+z počátku příslušné stage.
 
-Obecná paměť je v `utils/reward_state.py`, fyzikální pomocné funkce v
-`utils/kinematics.py`. Každý manager má vlastní historii; jednotlivé envy se
+`CenteredUpperBodyCOMReward.center_of_mass(ctx)` počítá těžiště přímo v reward
+třídě: vybere `root_link` (výchozí `torso_link`) a jeho potomky podle topologie
+načtené v Genesis a provede vážený průměr jejich těžišť a hmotností přes Torch.
+Data dostává z `state.robot.links.center_of_mass`, `mass` a `parent_names`.
+Nečte URDF ani neotáčí lokální inertial offsety. Výběr indexů se cachuje;
+výsledek pro stejný kořen se v jednom kroku sdílí s `UpperBodyCenterOfMassPenalty`.
+Obě třídy porovnávají XY polohu COM vůči `reference_link` (výchozí `pelvis`).
+Načtené údaje zahrnují sloučené linky i aktuální změny hmotností v solveru.
+
+Odměny s historií dědí z `StatefulRewardTerm`. Každá instance vlastní samostatný
+`RewardHistory` z `utils/reward_state.py` a zděděný `reset(env_ids=None)`.
+Její `__call__` začíná `ctx = self.context(ctx)`, aby historie fungovala také
+při samostatném použití bez manageru. Vlastní stav lze čistit přepsáním `reset`
+a zavoláním `super().reset(env_ids)`. Odměny bez paměti dědí z `RewardTerm`
+a reset nepotřebují.
+
+Manager detekuje hranice epizod a stages jednou pro celý batch a volá reset
+pouze pro odpovídající řádky. Jednotlivé envy ani aliasy stejné třídy se
 nemíchají. `reset_generation` odliší i reset do téže stage se stejným časovým
 čítačem. Odměna terminálního kroku se nejdřív spočítá ze stavu před resetem;
 v novém běhu se historie zahodí. Změna stage také zahodí staré průběžné rozdíly.
 Opakované zavolání manageru pro stejný dokončený krok vrátí cachovaný výsledek.
+
+Pro explicitní vymazání historie použij `manager.reset(env_ids)`; bez argumentu
+vymaže celou historii. Reset paměti nemění simulaci. Při auto-resetu prostředí
+jej nevolej před vyhodnocením terminální odměny; manager hranici pozná z metadat
+následujícího dokončeného kroku.
 
 Čtení kontaktů a kopie předchozích kloubových cílů se standardně neprovádějí.
 Zapnou se pouze při použití příslušných termů. `GraspForceReward`,
@@ -219,17 +265,27 @@ spolu se stavem scény. Prázdný seznam párů dává nulový úchop.
 batch = policy.collect(env, rollout_steps=32)
 metrics = policy.update(batch)
 
-# Samostatně po env.step(actions):
-rewards_by_policy = policy.reward_manager(env)
-raw_terms = policy.reward_manager.last_components
+# Odměny vlastní a počítá prostředí:
+obs, rewards_by_policy = env.step(actions)
+raw_terms = env.reward_manager.last_components
 ```
 
-Pro samostatný manager importuj `RewardManager` z `utils.rewards` a task modul:
-`RewardManager(cfg, scenario.num_stages, env.device, task_module=rewards)`.
-Před krokem nastav `env.include_contacts = manager.requires_contacts` a
-`env.include_reward_joint_targets = manager.requires_joint_targets`, pokud
-nepoužíváš `MultiPPO`, které obě volby nastaví automaticky. Po resetu ještě
-není k dispozici dokončený krok a výpočet odměn vyvolá chybu.
+Konfiguraci předej jako `ChairmanEnv(..., reward_config=cfg)` nebo použij
+`env.configure_rewards(cfg)`. Prostředí samo nastaví kontakty, kopie kloubových
+cílů a čtení inertial dat podle potřeb aktivních rewardů. `step()` vrací
+slovník tensorů `[num_envs]` pro jednotlivé politiky. `reset()` vrací stejně
+strukturované nulové odměny a čistí historii pouze resetovaných světů.
+PPO hotové odměny přebírá; žádný RewardManager nevlastní.
+
+Pro samostatný výpočet ze snapshotů je nadále dostupný
+`RewardManager(cfg, scenario.num_stages, device, task_module=rewards)`
+z `utils.rewards`. Jeho opakované volání nad stejným dokončeným krokem
+prostředí vrací cache. Po explicitním resetu není dokončený krok k dispozici.
+
+Samostatné COM reward třídě předej kontext vytvořený ze snapshotu získaného přes
+`sim.get_state(include_link_inertials=True)`. Chybějící data vyvolají jasnou chybu;
+žádný náhradní výpočet z URDF se neprovádí. `ChairmanEnv.step()` údaje zachytí
+ještě před případným auto-resetem, společně s ostatními vstupy pro odměny.
 
 Testovací referenční data byla vytvořená spuštěním původních 64 tříd nad osmi
 po sobě jdoucími kroky ve 12 světech s různými stages: 6 144 porovnávaných hodnot.
