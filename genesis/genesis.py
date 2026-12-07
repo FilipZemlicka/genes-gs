@@ -54,6 +54,7 @@ class Genesis:
             gs.init(backend=gs.gpu if scenario.backend == "cuda" else gs.cpu,
                     seed=scenario.seed, logging_level="warning")
         self.device = torch.device(gs.device)
+        self._link_com_frame = getattr(getattr(gs, "link_ref_frame", None), "link_COM", None)
         self.stage = torch.zeros(scenario.num_envs, dtype=torch.long, device=self.device)
         self._stage_physics_steps = torch.zeros_like(self.stage)
         self._joint_targets = None
@@ -122,7 +123,8 @@ class Genesis:
                 options["convexify"] = config.convexify
             options["recompute_inertia"] = config.recompute_inertia
             if config.morph == "urdf":
-                options["requires_jac_and_IK"] = config.requires_jac_and_IK
+                if getattr(self, "_link_com_frame", None) is None:
+                    options["requires_jac_and_IK"] = config.requires_jac_and_IK
                 options["links_to_keep"] = tuple(dict.fromkeys((
                     *config.links_to_keep, *config.link_names, *config.gaussian_files,
                     *((config.base_link_name,) if config.base_link_name else ()),
@@ -187,9 +189,11 @@ class Genesis:
             upper = self._joint_vector(cfg.joint_upper_limits, "joint_upper_limits")
             if (lower >= upper).any():
                 raise ValueError("Robot joint lower limits must be below upper limits")
-            # This installed Genesis exposes the setter on its public rigid solver.
-            global_indices = [self.robot.get_joint(name).dofs_idx[0] for name in self.joint_names]
-            self.scene.sim.rigid_solver.set_dofs_limit(lower, upper, dofs_idx=global_indices)
+            if getattr(self, "_link_com_frame", None) is not None:
+                self.robot.set_dofs_limit(lower, upper, dofs_idx_local=self._joint_indices)
+            else:
+                global_indices = [self.robot.get_joint(name).dofs_idx[0] for name in self.joint_names]
+                self.scene.sim.rigid_solver.set_dofs_limit(lower, upper, dofs_idx=global_indices)
             self._joint_lower_limits, self._joint_upper_limits = lower, upper
         if cfg.velocity_limit is not None:
             self._joint_velocity_limit = self._joint_vector(cfg.velocity_limit, "velocity_limit")
@@ -484,11 +488,13 @@ class Genesis:
         position = self._copy(entity.get_links_pos(relative=True))
         quaternion = self._copy(entity.get_links_quat(relative=True))
         angular_velocity = self._copy(entity.get_links_ang())
-        # Velocities from Genesis refer to the solver's link origin. A morph's
-        # inertial/user-frame offset can move the exported origin: v' = v + w×r.
-        solver_position = entity.get_links_pos(relative=False)
-        linear_velocity = self._copy(entity.get_links_vel())
-        linear_velocity.add_(torch.linalg.cross(angular_velocity, position-solver_position, dim=-1))
+        if self._link_com_frame is not None:
+            linear_velocity = self._copy(entity.get_links_vel(relative=True))
+        else:
+            # Older Genesis reports velocity at the solver's link origin.
+            solver_position = entity.get_links_pos(relative=False)
+            linear_velocity = self._copy(entity.get_links_vel())
+            linear_velocity.add_(torch.linalg.cross(angular_velocity, position-solver_position, dim=-1))
         links = LinkState(layout.link_names, position, quaternion, linear_velocity, angular_velocity,
                           parent_names=layout.parent_names)
         empty = lambda: torch.empty((self.scenario.num_envs, 0), device=self.device)
@@ -561,14 +567,18 @@ class Genesis:
     def _read_robot_link_inertials(self, links):
         """Capture solver COM positions and effective masses before any auto-reset.
 
-        Read once per requested snapshot. Include per-environment mass shifts,
-        which Genesis stores separately from the model's inertial masses.
+        Read once per requested snapshot, including runtime mass changes.
         """
-        center_of_mass = self._copy(self.robot.get_links_pos(ref="link_com"))
-        model_mass = self.robot.get_links_inertial_mass()
-        mass_shift = self.scene.sim.rigid_solver.get_links_mass_shift(
-            links_idx=list(range(self.robot.link_start, self.robot.link_end)))
-        mass = self._copy(model_mass + mass_shift)
+        frame = getattr(self, "_link_com_frame", None)
+        if frame is not None:
+            center_of_mass = self._copy(self.robot.get_links_pos(ref=frame))
+            mass = self._copy(self.robot.get_links_mass())
+        else:
+            center_of_mass = self._copy(self.robot.get_links_pos(ref="link_com"))
+            model_mass = self.robot.get_links_inertial_mass()
+            mass_shift = self.scene.sim.rigid_solver.get_links_mass_shift(
+                links_idx=list(range(self.robot.link_start, self.robot.link_end)))
+            mass = self._copy(model_mass + mass_shift)
         links.center_of_mass, links.mass = center_of_mass, mass
 
     def _read_contacts(self):

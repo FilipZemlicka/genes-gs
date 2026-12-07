@@ -143,6 +143,7 @@ class TrainingTensorBoard:
             cumulative[0] += successes
             cumulative[1] += completed
             metrics[f"{prefix}/occupancy"] = values["samples"] / samples
+            metrics[f"{prefix}/mean_active_envs"] = values["samples"] / self.control_steps
             metrics[f"{prefix}/completed"] = completed
             metrics[f"{prefix}/completed_total"] = cumulative[1]
             metrics[f"{prefix}/successes_total"] = cumulative[0]
@@ -209,3 +210,4 @@ class TrainingTensorBoard:
         for tag, value in metrics.items():
             self.writer.add_scalar(tag, value, env_steps)
         self.writer.flush()
+        return metrics

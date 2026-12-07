@@ -96,12 +96,13 @@ Pro těžiště a hmotnosti robotích linků použij volitelný snapshot:
 ```python
 state = sim.get_state(include_link_inertials=True)
 centers = state.robot.links.center_of_mass  # [num_envs, num_links, 3], metry
-masses = state.robot.links.mass             # [num_envs, num_links], kg
+masses = state.robot.links.mass             # [num_links] nebo [num_envs, num_links], kg
 parents = state.robot.links.parent_names    # rodič každého linku, None pro kořen
 ```
 
-Polohy těžišť pocházejí z Genesis `get_links_pos(ref="link_com")`. Hmotnosti
-pocházejí z aktuálních inertial dat solveru včetně per-env `mass_shift`.
+Genesis World 1.4.5 čte těžiště přes `get_links_pos(ref=gs.link_ref_frame.link_COM)`
+a aktuální hmotnosti přes `get_links_mass()`. Starší rozhraní používá
+`get_links_pos(ref="link_com")` a přičítá změny hmotností z polí `mass_shift`.
 Používá se načtený model, včetně slučování fixních linků a změn setrvačnosti.
 Tyto údaje se načítají pouze na žádost, jednou pro daný snapshot. Bez žádosti
 jsou `center_of_mass` a `mass` rovné `None`; topologie je dostupná vždy.

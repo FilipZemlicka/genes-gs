@@ -12,9 +12,12 @@ def read_contact_pairs_int64(robot,chair,*,convert=None):
         from genesis.utils.misc import qd_to_torch
         convert=qd_to_torch
     collider=robot._solver.collider
-    counts=convert(collider._collider_state.n_contacts,copy=False)
+    state = getattr(collider, "collider_state", None)
+    if state is None:
+        state = collider._collider_state
+    counts=convert(state.n_contacts,copy=False)
     count=int(counts.max().item())
-    order=convert(collider._collider_state.contact_sort_idx,transpose=True,copy=False)[:,:count].long()
+    order=convert(state.contact_sort_idx,transpose=True,copy=False)[:,:count].long()
     padding=torch.arange(count,device=order.device)[None,:] >= counts[:,None]
     order=order.masked_fill(padding,0)
     result={}

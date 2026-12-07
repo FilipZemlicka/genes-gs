@@ -96,13 +96,16 @@ def robot_camera_pose(state, settings):
             position+rotate(settings["look_at_offset"]),rotate((0.,0.,1.)))
 
 
+def select_video_camera(cameras, name, **overrides):
+    if name not in cameras:
+        raise ValueError(f"Unknown video camera {name!r}. Available cameras: {', '.join(cameras)}")
+    return {name: {**cameras[name], **overrides, "enabled": True}}
+
+
 def update_evaluation_camera(env, settings):
-    if settings["view"] == "robot":
-        position, look_at, up = robot_camera_pose(env.state,settings["robot"])
-    else:
-        position = settings["third_person"]["position"]
-        look_at = settings["third_person"]["look_at"]
-        up = (0.,0.,1.)
+    if settings["view"] != "robot":
+        return
+    position, look_at, up = robot_camera_pose(env.state,settings["robot"])
     # Genesis camera poses are local to the selected world (env 0 here).
-    env.sim.cameras["evaluation"].set_pose(pos=position,lookat=look_at,up=up)
+    env.sim.cameras[settings.get("camera", "evaluation")].set_pose(pos=position,lookat=look_at,up=up)
     env.sim.invalidate_state_cache()

@@ -38,6 +38,22 @@ pasivní `stiffness/damping` se ponechávají modelu. Globální přepínače ko
 patří do `Scenario`. USD/MJCF a volby pro jiné simulátory nejsou součástí
 konfigurace používané tímto Genesis URDF rozhraním.
 
+## Objekty a kamery ve scéně
+
+V `configs/chairman/base.yaml` a `configs/chairman_skrl/base.yaml` mají objekty
+a kamery vlastní seznamy pojmenovaných položek pod `environment.assets` a
+`environment.cameras`. Pro výměnu židle změň `environment.assets.chair.file`.
+Stejnou cestu můžeš přepsat v odvozeném YAML nebo přes parametr
+`environment.assets.chair.file=data/assets/chair_v2/urdf/chair.urdf`.
+Další objekt přidáš pod vlastním jménem a nastavíš mu `file`, `morph`
+(`urdf` nebo `mesh`), `fixed` a `pose.position`, případně `pose.quaternion`
+v pořadí WXYZ. Tato póza platí při vytvoření scény. Chairman při resetu
+fáze 0 vybírá pózu robota a židle podle `task/chairman/reset.py`.
+
+Kamera má vlastní `position`, `look_at`, `up`, `width`, `height`, `fov` a
+volitelný `env_index`. Položka `enabled: false` umožňuje použít kameru jen pro
+video. Video ji aktivuje podle jména v `video.camera`.
+
 Další úloha má vlastní složku `configs/<task>/`. Reward třídy, výchozí váhy a
 stages patří do `task/chairman/rewards.py`; `policies/ppo.yaml` je může přepsat.
 Tyto soubory se samostatně načítají do checkpointu, aby evaluace používala
@@ -82,6 +98,11 @@ Podmínky a pevné referenční body židle popisuje [task README](../task/chair
 ## TensorBoard
 
 `chairman` i `chairman_skrl` zapisují metriky po každém rolloutu.
+V interaktivním terminálu se přehled tréninku průběžně překresluje. Při
+přesměrování výstupu se tabulka vypíše po prvním, každém padesátém a posledním
+rolloutu. Rozdíl v závorce u odměny a lossu se počítá vůči průměru až deseti
+předchozích rolloutů. `Active avg` ukazuje průměrný počet prostředí ve fázi
+a `Completed` počet jejích ukončených pokusů v daném rolloutu.
 Příkaz spusť ve stejném prostředí jako trénink.
 
 ```bash
@@ -153,8 +174,8 @@ python main.py chairman/eval_ppo_video evaluation.model_directory=outputs/chairm
 ```
 
 `video.checkpoint` je relativní ke složce modelu nebo absolutní. Video vždy běží
-s jedním envem. `third_person` používá pevnou pozici a cíl kamery nastavené v
-`video.third_person`. `robot` sleduje `head_link` včetně jeho rotace; lokální
+s jedním envem. `third_person` používá pevnou pózu kamery vybrané přes
+`video.camera` z `environment.cameras`. `robot` sleduje `head_link` včetně jeho rotace; lokální
 odsazení kamery a pohled určují `video.robot.position_offset` a `look_at_offset`.
 Tento režim používá Genesis RGB renderer. `headless: true` video nevypíná.
 

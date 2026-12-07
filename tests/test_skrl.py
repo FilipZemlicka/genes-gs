@@ -183,10 +183,13 @@ def test_timeout_bootstrap_uses_terminal_values_and_does_not_mutate_env_rewards(
             torch.testing.assert_close(stored, raw[name] + 1.8)
 
 
-def test_config_cli_and_full_train_resume_eval_pipeline(tmp_path):
+def test_config_cli_and_full_train_resume_eval_pipeline(tmp_path, capsys):
     cfg = tiny_config()
     cfg['output_directory'] = str(tmp_path)
     directory = run(cfg, env_factory=factory)
+    console = capsys.readouterr().out
+    assert 'Actor loss' in console and 'Critic loss' in console
+    assert 'Last checkpoint checkpoint_000000000004.pt' in console
     checkpoint = directory / 'checkpoint_000000000004.pt'
     assert checkpoint.is_file() and (directory / 'metrics.jsonl').is_file()
     assert len(json.loads((directory / 'metrics.jsonl').read_text())['policies']) == 6

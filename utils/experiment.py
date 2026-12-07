@@ -1,6 +1,5 @@
 """Config-driven training, checkpoint evaluation and a single-world video."""
 from contextlib import ExitStack
-from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from math import ceil, isfinite
@@ -13,12 +12,12 @@ import numpy as np
 import torch
 import yaml
 
-from core import CameraConfig
 from policy.ppo.multi_ppo import MultiPPO, load_policy_config, observation_fields
 from utils.config import ROOT, read_yaml_config
 from utils.evaluation import discover_checkpoints, evaluate_checkpoint, write_evaluation
 from utils.tensorboard import TrainingTensorBoard
-from utils.video import FFmpegVideoWriter, update_evaluation_camera
+from utils.training_console import TrainingConsole
+from utils.video import FFmpegVideoWriter, select_video_camera, update_evaluation_camera
 
 
 def project_path(value):
@@ -41,7 +40,7 @@ def load_run_config(name, overrides=()):
     if cfg.get("mode") not in ("train", "eval", "eval_video") or cfg.get("task") != "chairman":
         raise ValueError("Run configs require task: chairman and mode: train/eval/eval_video")
     for section, keys in (("environment", ("num_envs", "decimation")), ("training", ("iterations", "rollout_steps", "save_interval")),
-                          ("evaluation", ("episodes", "total_step_cap")), ("video", ("width", "height", "fps"))):
+                          ("evaluation", ("episodes", "total_step_cap")), ("video", ("fps",))):
         for key in keys:
             value = cfg[section][key]
             if type(value) is not int or value < 1:
@@ -49,8 +48,9 @@ def load_run_config(name, overrides=()):
     video = cfg["video"]
     if video["view"] not in ("robot", "third_person"):
         raise ValueError("video.view must be robot or third_person")
-    if any(video[key] % 2 for key in ("width", "height")):
-        raise ValueError("Video width/height must be even")
+    if any(value is not None and (type(value) is not int or value < 2 or value % 2)
+           for value in (video.get("width"), video.get("height"))):
+        raise ValueError("Video width/height overrides must be positive even integers")
     if not isfinite(video["seconds"]) or video["seconds"] <= 0:
         raise ValueError("video.seconds must be finite and positive")
     dt = cfg["environment"]["dt"]
@@ -77,12 +77,18 @@ def make_run_scenario(cfg):
     from main import make_scenario
     args = dict(cfg["environment"])
     video = cfg["video"]
-    args.update(video=cfg["mode"]=="eval_video", width=video["width"],height=video["height"])
+    if cfg["mode"] == "eval_video":
+        cameras = args.get("cameras")
+        if cameras is None:
+            cameras = read_yaml_config("chairman/base")["environment"]["cameras"]
+        overrides = {**video.get("third_person", {}),
+                     **{key: video[key] for key in ("width", "height", "fov") if video.get(key) is not None}}
+        args["cameras"] = select_video_camera(cameras, video.get("camera", "evaluation"), **overrides)
     scenario = make_scenario(SimpleNamespace(**args))
     if cfg["mode"] == "eval_video":
-        camera = video["third_person"]
-        scenario = replace(scenario,cameras=(CameraConfig(name="evaluation",width=video["width"],height=video["height"],
-                           position=tuple(camera["position"]),look_at=tuple(camera["look_at"]),fov=video["fov"]),))
+        camera = next(camera for camera in scenario.cameras if camera.name == video.get("camera", "evaluation"))
+        if camera.width % 2 or camera.height % 2:
+            raise ValueError("Video camera width/height must be even")
     return scenario
 
 
@@ -138,25 +144,26 @@ def run_experiment(cfg, *, env_factory=None):
                 path = output/f"checkpoint_{policy.env_steps:012d}.pt"
                 policy.save(path)
                 return path
-            save()
+            last_checkpoint = save()
             monitor = (stack.enter_context(TrainingTensorBoard(output / "tensorboard", env))
                        if cfg["training"].get("tensorboard", True) else None)
             print(f"Training output: {output}",flush=True)
-            for _ in range(cfg["training"]["iterations"]):
+            console = TrainingConsole(cfg["training"]["iterations"], policy.env_steps)
+            for iteration in range(1, console.iterations + 1):
                 diagnostics = {} if monitor else None
                 if monitor:
                     monitor.begin_iteration()
                 rollout = policy.collect(env, rollout_steps=cfg["training"]["rollout_steps"],
                                          on_step=monitor.observe_step if monitor else None)
                 metrics = policy.update(rollout, diagnostics=diagnostics)
-                if monitor:
-                    monitor.write(policy.updates, policy.env_steps, metrics, diagnostics)
+                telemetry = monitor.write(policy.updates, policy.env_steps, metrics, diagnostics) if monitor else None
                 record = dict(update=policy.updates,env_steps=policy.env_steps,policies=metrics)
                 with (output/"metrics.jsonl").open("a") as handle:
                     handle.write(json.dumps(record)+"\n")
-                print(json.dumps(record),flush=True)
                 if policy.updates % cfg["training"]["save_interval"] == 0:
-                    save()
+                    last_checkpoint = save()
+                console.update(iteration, record, telemetry=telemetry, snapshots=env.curriculum.snapshot_counts,
+                               checkpoint=last_checkpoint)
             print(f"Checkpoint: {save()}",flush=True)
             return output
         if mode == "eval":
@@ -241,12 +248,15 @@ def record_video(env, policy, settings, output):
     # represented by an integer number of control steps between frames.
     total_frames = max(1,ceil(settings["seconds"]*settings["fps"]))
     frame_index = 1  # the first frame is recorded at t=0
-    with FFmpegVideoWriter(output,width=settings["width"],height=settings["height"],fps=settings["fps"]) as writer:
-        def frame():
-            update_evaluation_camera(env,settings)
-            state = env.sim.get_camera_state("evaluation",render=True)
-            return state.rgb.numpy()
-        writer.add(frame())
+    def frame():
+        update_evaluation_camera(env,settings)
+        state = env.sim.get_camera_state(settings.get("camera", "evaluation"),render=True)
+        return state.rgb.numpy()
+
+    first_frame = frame()
+    height, width = first_frame.shape[:2]
+    with FFmpegVideoWriter(output,width=width,height=height,fps=settings["fps"]) as writer:
+        writer.add(first_frame)
         for step in range(steps):
             actions, _ = policy.act(obs,deterministic=True)
             obs, _ = env.step(actions)

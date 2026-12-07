@@ -246,14 +246,16 @@ def test_real_reward_ppo_update_and_optional_contact_feedback(request):
         assert spy.call_count==1
 
 
-def test_int64_contact_compatibility_applies_per_world_sorting_and_masks_padding():
+@pytest.mark.parametrize("state_attr", ["_collider_state", "collider_state"])
+def test_int64_contact_compatibility_applies_per_world_sorting_and_masks_padding(state_attr):
     from utils.genesis_contacts import read_contact_pairs_int64
     data={'link_a':torch.tensor([[100,200,102],[0,101,0]],dtype=torch.int32),
           'link_b':torch.tensor([[200,101,200],[200,200,200]],dtype=torch.int32),
           'force':torch.arange(18).reshape(2,3,3).float()}
-    collider=SimpleNamespace(_collider_state=SimpleNamespace(
+    state=SimpleNamespace(
         n_contacts=torch.tensor([2,1],dtype=torch.int32),
-        contact_sort_idx=torch.tensor([[2,0,99],[1,-9,99]],dtype=torch.int32)),_contact_data=data)
+        contact_sort_idx=torch.tensor([[2,0,99],[1,-9,99]],dtype=torch.int32))
+    collider=SimpleNamespace(_contact_data=data, **{state_attr:state})
     robot=SimpleNamespace(_solver=SimpleNamespace(collider=collider),link_start=100,link_end=103)
     chair=SimpleNamespace(link_start=200,link_end=201)
     result=read_contact_pairs_int64(robot,chair,convert=lambda value,**kwargs:value)

@@ -11,7 +11,30 @@ environment:
   decimation: 4              # policy period = dt * decimation; default 50 Hz
   env_spacing: [3.0, 3.0]
   robot_position: [0.0, 0.0, 0.8]
-  chair_position: [0.9, 0.0, 0.03]
+  assets:
+    chair:
+      file: data/assets/chair/urdf/chair.urdf
+      morph: urdf
+      fixed: true
+      pose:
+        position: [0.9, 0.0, 0.03]
+  cameras:
+    evaluation:
+      enabled: false  # video.camera activates this camera in video mode
+      position: [2.6, -3.0, 1.9]
+      look_at: [0.45, 0.0, 0.8]
+      up: [0.0, 0.0, 1.0]
+      width: 640
+      height: 480
+      fov: 60.0
+    overview:
+      enabled: false  # used by main.py --video
+      position: [2.6, -3.0, 1.9]
+      look_at: [0.45, 0.0, 0.8]
+      up: [0.0, 0.0, 1.0]
+      width: 640
+      height: 480
+      fov: 50.0
   motion_checkpoint: data/robot/g1/policies/motion.pt
   stage_time_limits: [16, 8, 6, 16, 4, 4]
   reset_curriculum: true
@@ -45,12 +68,10 @@ video:
   seconds: 20.0
   stop_on_done: true
   fps: 25
-  width: 640
-  height: 480
-  fov: 60.0
-  third_person:
-    position: [2.6, -3.0, 1.9]
-    look_at: [0.45, 0.0, 0.8]
+  camera: evaluation
+  width: null  # optional override for the selected camera
+  height: null
+  fov: null
   robot:
     link: head_link
     # G1 head_link's frame is below its visual head; the eyes are about +0.5 m in Z.

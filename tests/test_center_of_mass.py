@@ -156,13 +156,18 @@ def test_physical_genesis_com_matches_analytic_mass_average(request, tmp_path, m
         expected = torch.tensor([.3, 0., .5], device=sim.device).expand(2, -1)
         torch.testing.assert_close(reward.center_of_mass(ctx), expected, atol=1.e-5, rtol=1.e-5)
         assert ('hand' not in state.robot.links.names) == merge_fixed_links
-        # Real per-world mass randomization must be included, not just URDF masses.
+        # Read the current solver mass after a runtime change.
         torso = state.robot.links.names.index('torso_link')
-        sim.robot.set_mass_shift(torch.tensor([[1.], [2.]], device=sim.device), links_idx_local=[torso])
+        if getattr(getattr(gs, "link_ref_frame", None), "link_COM", None) is not None:
+            shift = torch.ones_like(state.robot.links.mass[..., torso])
+            sim.robot.set_links_mass(state.robot.links.mass[..., torso:torso+1] + shift[..., None],
+                                     links_idx_local=[torso])
+        else:
+            shift = torch.tensor([1., 2.], device=sim.device)
+            sim.robot.set_mass_shift(shift[:, None], links_idx_local=[torso])
         sim.step()
         updated = sim.get_state(include_link_inertials=True)
-        torch.testing.assert_close(updated.robot.links.mass[:, torso] - state.robot.links.mass[:, torso],
-                                   torch.tensor([1., 2.], device=sim.device))
+        torch.testing.assert_close((updated.robot.links.mass - state.robot.links.mass)[..., torso], shift)
         # Snapshot COM is independent of subsequent resets and solver updates.
         saved = state.robot.links.center_of_mass.clone()
         reset = sim.get_state()

@@ -13,7 +13,8 @@ from core import LinkState
 from env.chairman_env import ChairmanEnv
 from policy.ppo.multi_ppo import load_policy_config
 from utils.evaluation import discover_checkpoints, evaluate_checkpoint, write_evaluation
-from utils.experiment import load_run_config, run_experiment
+from utils.experiment import load_run_config, make_run_scenario, run_experiment
+from utils.training_console import TrainingConsole
 from utils.video import robot_camera_pose
 from test_chairman_env import FakeSimulation, FakeWalker
 
@@ -80,7 +81,45 @@ def test_config_modes_and_forced_video_single_world():
         load_run_config('chairman/eval_ppo_video',['environment.decimation=3'])
 
 
-def test_training_resume_and_evaluation_outputs(tmp_path):
+def test_console_compares_with_previous_ten_rollouts(capsys):
+    console = TrainingConsole(iterations=12, env_steps=0)
+    for iteration in range(1, 13):
+        console.update(iteration, {
+            "update": iteration, "env_steps": iteration * 4,
+            "policies": {"arm": {"reward_mean": iteration, "loss": -iteration}},
+        })
+    output = capsys.readouterr().out
+    assert "1 (-)" in output
+    assert "12 (+5.5)" in output
+    assert "-12 (-5.5)" in output
+
+
+@pytest.mark.parametrize("train,video", [
+    ("chairman/train_ppo", "chairman/eval_ppo_video"),
+    ("chairman_skrl/train", "chairman_skrl/video"),
+])
+def test_scene_uses_named_yaml_assets_and_cameras(train, video):
+    overrides = ["environment.assets.chair.file=chair_v2.urdf"]
+    cfg = load_run_config(train, overrides)
+    cfg["environment"]["assets"]["table"] = dict(file="table.obj", morph="mesh",
+                                                pose=dict(position=[1., 2., 3.]))
+    scenario = make_run_scenario(cfg)
+    assert [asset.file for asset in scenario.assets] == ["chair_v2.urdf", "table.obj"]
+    assert scenario.assets[1].pose.position == (1., 2., 3.)
+    assert scenario.cameras == ()
+
+    cfg = load_run_config(video, [*overrides, "video.width=64"])
+    cfg["environment"]["cameras"]["side"] = dict(enabled=False, height=96, fov=40.,
+                                                up=[0., 1., 0.])
+    cfg["video"]["camera"] = "side"
+    scenario = make_run_scenario(cfg)
+    camera, = scenario.cameras
+    assert (camera.name, camera.width, camera.height, camera.fov) == ("side", 64, 96, 40.)
+    assert camera.up == (0., 1., 0.)
+    assert cfg["environment"]["cameras"]["side"]["enabled"] is False
+
+
+def test_training_resume_and_evaluation_outputs(tmp_path, capsys):
     config = load_policy_config()
     config['defaults'].update(epochs=1,minibatch_size=4)
     for policy in config['policies'].values():
@@ -93,6 +132,9 @@ def test_training_resume_and_evaluation_outputs(tmp_path):
         'training.iterations=1','training.rollout_steps=2','training.save_interval=1',
         'environment.stage_time_limits=[0.03,0.03,0.03,0.03,0.03,0.03]'])
     output = run_experiment(cfg,env_factory=factory)
+    console = capsys.readouterr().out
+    assert 'Rollout 1/1' in console and 'Policy' in console and 'Timeouts' in console
+    assert 'Steps 4 | FPS' in console and '"env_steps"' not in console
     events = EventAccumulator(str(output / 'tensorboard')).Reload()
     assert events.Scalars('stages/stage_0/timeouts')[0].value == 2
     assert events.Scalars('policies/waist/policy_loss')[0].step == 4

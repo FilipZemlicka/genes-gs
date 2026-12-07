@@ -12,6 +12,7 @@ from utils.experiment import (load_run_config, make_run_scenario, project_path,
                               record_video, seed_all, stamp)
 from utils.evaluation import discover_checkpoints, evaluate_checkpoint, write_evaluation
 from utils.tensorboard import TrainingTensorBoard
+from utils.training_console import TrainingConsole
 
 
 def load_config(name='chairman_skrl/train', overrides=()):
@@ -88,25 +89,25 @@ def run(cfg, *, env_factory=None):
                 path = output / f'checkpoint_{policy.env_steps:012d}.pt'
                 policy.save(path)
                 return path
-            if not debug:
-                save()
+            last_checkpoint = None if debug else save()
             monitor = (stack.enter_context(TrainingTensorBoard(output / 'tensorboard', env.core))
                        if cfg['training'].get('tensorboard', True) else None)
             print(f"{'Debug' if debug else 'Training'} output: {output}", flush=True)
-            for _ in range(cfg['training']['iterations']):
+            console = TrainingConsole(cfg['training']['iterations'], policy.env_steps)
+            for iteration in range(1, console.iterations + 1):
                 diagnostics = {} if monitor else None
                 if monitor:
                     monitor.begin_iteration()
                 metrics = policy.train_iteration(on_step=monitor.observe_step if monitor else None,
                                                  diagnostics=diagnostics)
-                if monitor:
-                    monitor.write(policy.updates, policy.env_steps, metrics, diagnostics)
+                telemetry = monitor.write(policy.updates, policy.env_steps, metrics, diagnostics) if monitor else None
                 row = dict(update=policy.updates, env_steps=policy.env_steps, policies=metrics)
                 with (output / 'metrics.jsonl').open('a') as handle:
                     handle.write(json.dumps(row) + '\n')
-                print(json.dumps(row), flush=True)
                 if not debug and policy.updates % cfg['training']['save_interval'] == 0:
-                    save()
+                    last_checkpoint = save()
+                console.update(iteration, row, telemetry=telemetry, snapshots=env.core.curriculum.snapshot_counts,
+                               checkpoint=last_checkpoint)
             if not debug:
                 print(f'Checkpoint: {save()}', flush=True)
             return output

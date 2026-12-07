@@ -1,4 +1,4 @@
-"""Reset integration checks; opt in to real GPU physics with --run-genesis."""
+"""Reset integration checks; opt in to real physics with --run-genesis."""
 from dataclasses import replace
 from copy import deepcopy
 import pytest
@@ -17,6 +17,10 @@ def test_headless_and_real_time_are_explicit_scenario_options():
 def test_reset_poses_joints_velocities_cameras_and_selected_worlds(request, tmp_path):
     if not request.config.getoption("--run-genesis"):
         pytest.skip("Use --run-genesis to run the physical reset integration test")
+    import genesis as gs
+
+    backend = torch.device(gs.device).type if getattr(gs, "_initialized", False) else (
+        "cuda" if torch.cuda.is_available() else "cpu")
     model = tmp_path / "hinge.urdf"
     model.write_text('''<robot name="hinge">
       <link name="base"><inertial><mass value="1"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial><visual><geometry><box size="0.1 0.1 0.1"/></geometry></visual></link>
@@ -29,7 +33,8 @@ def test_reset_poses_joints_velocities_cameras_and_selected_worlds(request, tmp_
         assets=(AssetConfig(name="chair", file=model, fixed=True, pose=Pose(position=(1.,0.,0.))),),
         cameras=(CameraConfig(name="overview", env_index=1, width=32, height=32),),
         room=RoomConfig(pose=Pose(position=(0, 0, 0))),
-        num_envs=2, backend="cuda", headless=True, collision=False, ground=False,
+        num_envs=2, backend=backend,
+        headless=True, collision=False, ground=False,
     )
     Genesis = integration("genesis/genesis.py").Genesis
     with Genesis(cfg) as sim:

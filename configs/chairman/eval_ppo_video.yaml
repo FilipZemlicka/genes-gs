@@ -12,5 +12,3 @@ video:
   seconds: 20.0
   stop_on_done: true
   fps: 25
-  width: 640
-  height: 480

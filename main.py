@@ -24,6 +24,7 @@ import torch
 from core import AssetConfig, CameraConfig, Pose, Scenario
 from configs.g1 import G1_CONFIG, make_g1_config
 from env.chairman_env import ChairmanEnv
+from utils.config import read_yaml_config
 from utils.video import FFmpegVideoWriter
 from utils.walk import DEFAULT_CHECKPOINT
 from task.chairman.checker import DEFAULT_STAGE_TIME_LIMITS
@@ -33,20 +34,35 @@ ROOT = Path(__file__).resolve().parent
 
 
 def make_scenario(args) -> Scenario:
+    assets = getattr(args, "assets", None)
+    cameras = getattr(args, "cameras", None)
+    if assets is None or cameras is None:
+        defaults = read_yaml_config("chairman/base")["environment"]
+        if assets is None:
+            assets = defaults["assets"]
+        if cameras is None:
+            cameras = defaults["cameras"]
+    asset_configs = []
+    for name, config in assets.items():
+        options = dict(config)
+        pose = Pose(**{key: tuple(value) for key, value in options.pop("pose", {}).items()})
+        asset_configs.append(AssetConfig(name=name, pose=pose, **options))
+    camera_configs = []
+    for name, config in cameras.items():
+        options = dict(config)
+        if options.pop("enabled", True):
+            for key in ("position", "look_at", "up"):
+                if key in options:
+                    options[key] = tuple(options[key])
+            camera_configs.append(CameraConfig(name=name, **options))
     return Scenario(
         robot=make_g1_config(
             urdf_file=getattr(args, "robot_urdf", G1_CONFIG.urdf_file),
             pose=Pose(position=tuple(getattr(args, "robot_position", G1_CONFIG.pose.position))),
             fixed=not args.free_base,
         ),
-        assets=(AssetConfig(
-            name="chair", file=getattr(args,"chair_urdf","data/assets/chair/urdf/chair.urdf"), fixed=True,
-            pose=Pose(position=tuple(getattr(args,"chair_position",(.9,0.,.03)))),
-        ),),
-        cameras=(CameraConfig(
-            name="overview", position=(2.6, -3., 1.9), look_at=(0.45, 0., 0.8),
-            width=args.width, height=args.height,
-        ),) if args.video else (),
+        assets=tuple(asset_configs),
+        cameras=tuple(camera_configs),
         num_envs=args.num_envs, env_spacing=tuple(getattr(args,"env_spacing",(3.,3.))), dt=getattr(args,"dt",.005),
         backend=args.backend, seed=args.seed,
         headless=args.headless, real_time=not args.headless,
@@ -66,6 +82,10 @@ def make_scenario(args) -> Scenario:
 def run(args):
     if args.video and shutil.which("ffmpeg") is None:
         raise FileNotFoundError("Video export requires ffmpeg on PATH")
+    if args.video:
+        from utils.video import select_video_camera
+        args.cameras = select_video_camera(read_yaml_config("chairman/base")["environment"]["cameras"],
+                                           "overview", width=args.width, height=args.height)
     scenario = make_scenario(args)
     policy_config = None
     env_options = {}
