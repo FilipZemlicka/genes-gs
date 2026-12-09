@@ -1,4 +1,73 @@
 extends:
-- chairman_skrl/base.yaml
+  - chairman_skrl/base.yaml
 mode: train
 
+training:
+  model_name: g1_skrl_ippo
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  tensorboard: true
+  checkpoint: null
+
+policy:
+  # Kladné váhy přidávají odměnu, záporné penalizují. 0.0 vypne daný člen.
+  reward_weights:
+    waist:
+      CenteredUpperBodyCOMReward: 1.0
+      FaceChairAllStagesReward: 0.3
+      TerminationCfg: -10.0
+      WaistVelocityPenalty: -0.2
+      PolicyDeltaAction_waist: -0.3
+      PulledChairStillnessReward: -0.1
+
+    walking:
+      DirectionStageProgressReward: 1.0
+      ApproachAndStandReward: 2.0
+      PelvisFacingChairReward: 0.15
+      StayNearAnchorReward: 0.15
+      Stage3ReverseVelocityReward: 2.0
+      PullChairReward: 1.25
+      KeepChairStillPenaltyWalk: -1.0
+      PolicyDeltaAction_walking: -0.3
+      PulledChairStillnessReward: -0.1
+
+    left_arm:
+      ArmStageProgressReward: 1.0
+      LeftStage0ArmPoseReward: 1.0
+      LeftHandDistanceReward: 1.2
+      LeftHandOrientationReward: 0.8
+      PullChairReward: 0.25
+      KeepChairStillPenaltyArms: -1.0
+      LeftArmVelocityPenalty: -0.1
+      LeftStage3HandDriftPenalty: -0.1
+      PolicyDeltaAction_left_arm: -0.2
+      PulledChairStillnessReward: -0.1
+
+    right_arm:
+      ArmStageProgressReward: 1.0
+      RightStage0ArmPoseReward: 1.0
+      RightHandDistanceReward: 1.2
+      RightHandOrientationReward: 0.8
+      PullChairReward: 0.25
+      KeepChairStillPenaltyArms: -1.0
+      RightArmVelocityPenalty: -0.1
+      RightStage3HandDriftPenalty: -0.1
+      PolicyDeltaAction_right_arm: -0.2
+      PulledChairStillnessReward: -0.1
+
+    left_fingers:
+      FingerStageProgressReward: 0.5
+      LeftOpenFingersReward: 0.5
+      LeftStage2FingerJointPositionReward: 1.0
+      LeftReleaseFingersReward: 1.0
+      PolicyDeltaAction_left_fingers: -0.1
+      PulledChairStillnessReward: -0.1
+
+    right_fingers:
+      FingerStageProgressReward: 0.5
+      RightOpenFingersReward: 0.5
+      RightStage2FingerJointPositionReward: 1.0
+      RightReleaseFingersReward: 1.0
+      PolicyDeltaAction_right_fingers: -0.1
+      PulledChairStillnessReward: -0.1

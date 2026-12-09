@@ -12,3 +12,4 @@ video:
   seconds: 20.0
   stop_on_done: true
   fps: 25
+  table: false  # show a live window with upper-body joint positions and targets

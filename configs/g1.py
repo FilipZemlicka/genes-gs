@@ -26,9 +26,12 @@ JOINTS = {
     'right_knee_joint': (150, 4, 139, -0.087267, 2.8798, 0.3),
     'right_ankle_pitch_joint': (40, 2, 50, -0.87267, 0.5236, -0.2),
     'right_ankle_roll_joint': (40, 2, 50, -0.2618, 0.2618, 0.0),
+    #waist
+    
     'waist_yaw_joint': (300, 3, 88, -2.618, 2.618, 0.0),
     'waist_roll_joint': (300, 3, 88, -0.52, 0.52, 0.0),
     'waist_pitch_joint': (300, 3, 88, -0.52, 0.52, 0.0),
+    #left arm
     'left_shoulder_pitch_joint': (100, 2, 25, -3.0892, 2.6704, 0.0),
     'left_shoulder_roll_joint': (100, 2, 25, -1.5882, 2.2515, 0.0),
     'left_shoulder_yaw_joint': (50, 2, 25, -2.618, 2.618, 0.0),
@@ -36,6 +39,7 @@ JOINTS = {
     'left_wrist_roll_joint': (20, 1, 20, -1.972222054, 1.972222054, 0.0),
     'left_wrist_pitch_joint': (20, 1, 20, -1.614429558, 1.614429558, 0.0),
     'left_wrist_yaw_joint': (20, 1, 20, -1.614429558, 1.614429558, 0.0),
+    #left hand
     'left_hand_thumb_0_joint': (5, 0.5, 2.45, -1.04719755, 1.04719755, 0.0),
     'left_hand_thumb_1_joint': (5, 0.5, 1.4, -0.72431163, 1.04719755, 0.0),
     'left_hand_thumb_2_joint': (5, 0.5, 1.4, 0.0, 1.74532925, 0.0),
@@ -43,6 +47,7 @@ JOINTS = {
     'left_hand_middle_1_joint': (5, 0.5, 1.4, -1.74532925, 0.0, 0.0),
     'left_hand_index_0_joint': (5, 0.5, 1.4, -1.57079632, 0.0, 0.0),
     'left_hand_index_1_joint': (5, 0.5, 1.4, -1.74532925, 0.0, 0.0),
+    #right arm
     'right_shoulder_pitch_joint': (100, 2, 25, -3.0892, 2.6704, 0.0),
     'right_shoulder_roll_joint': (100, 2, 25, -2.2515, 1.5882, 0.0),
     'right_shoulder_yaw_joint': (50, 2, 25, -2.618, 2.618, 0.0),
@@ -50,6 +55,7 @@ JOINTS = {
     'right_wrist_roll_joint': (20, 1, 20, -1.972222054, 1.972222054, 0.0),
     'right_wrist_pitch_joint': (20, 1, 20, -1.614429558, 1.614429558, 0.0),
     'right_wrist_yaw_joint': (20, 1, 20, -1.614429558, 1.614429558, 0.0),
+    #right hand
     'right_hand_thumb_0_joint': (5, 0.5, 2.45, -1.04719755, 1.04719755, 0.0),
     'right_hand_thumb_1_joint': (5, 0.5, 1.4, -1.04719755, 0.72431163, 0.0),
     'right_hand_thumb_2_joint': (5, 0.5, 1.4, -1.74532925, 0.0, 0.0),
@@ -221,3 +227,15 @@ def make_g1_config(**overrides) -> RobotConfig:
     elif "file" in overrides:
         overrides["urdf_file"] = overrides["file"]
     return replace(deepcopy(G1_CONFIG), **overrides)
+
+
+def with_unitree_upper_body_pd(robot: RobotConfig) -> RobotConfig:
+    """Apply Unitree RL Lab's G1 29-DoF waist yaw, shoulder and elbow gains."""
+    gains = {"waist_yaw_joint": (200.0, 5.0)}
+    gains.update({name: (40.0, 1.0) for name in UPPER_JOINT_NAMES
+                  if "_shoulder_" in name or name.endswith("_elbow_joint")})
+    kp = dict(zip(robot.joint_names, robot.joint_values(robot.kp, robot.joint_names, "kp")))
+    kd = dict(zip(robot.joint_names, robot.joint_values(robot.kd, robot.joint_names, "kd")))
+    for name, (position_gain, velocity_gain) in gains.items():
+        kp[name], kd[name] = position_gain, velocity_gain
+    return replace(robot, kp=kp, kd=kd)

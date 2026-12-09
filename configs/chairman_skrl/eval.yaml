@@ -1,7 +1,17 @@
 extends:
-- chairman_skrl/base.yaml
+  - chairman_skrl/base.yaml
 mode: eval
 environment:
   reset_curriculum: false
   enable_disk_load: false
   enable_disk_save: false
+
+evaluation:
+  model_directory: outputs/chairman_skrl/g1_skrl_ippo_20261207_185605_306069_utc
+  checkpoint_pattern: checkpoint_*.pt
+  episodes: 64
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum
+  seed: 1
+  output_directory: null

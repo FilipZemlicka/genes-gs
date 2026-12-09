@@ -3,7 +3,16 @@
 # are transformed by tanh into physical bounds in ChairmanEnvSK.
 policy:
   name: skrl_ippo
+  control:
+    pd_profile: unitree_rl_lab
+    # Upper joint target speed [rad/s], then vx, vy [m/s²] and yaw [rad/s²] command rates.
+    action_rate_limits: [4.0, 1.5, 1.5, 3.0]
   reward_terms: {}
+
+
+
+
+  
   defaults:
     actor_hidden_dims:
     - 256

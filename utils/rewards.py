@@ -132,8 +132,11 @@ class RewardManager:
             definitions[name] = {**definitions.get(name, {}), **spec}
         self.weights = {}
         used = set()
+        reward_weights = config.get("reward_weights", {})
+        if not isinstance(reward_weights, Mapping) or set(reward_weights) - default_weights.keys():
+            raise ValueError("reward_weights must map known policies to reward weights")
         for policy, cfg in config["policies"].items():
-            weights = cfg.get("rewards", default_weights[policy])
+            weights = reward_weights.get(policy, cfg.get("rewards", default_weights[policy]))
             if not isinstance(weights, Mapping):
                 raise ValueError(f"{policy}.rewards must map reward names to weights")
             self.weights[policy] = {}

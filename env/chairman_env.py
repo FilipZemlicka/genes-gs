@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import importlib
+from math import isfinite
 import torch
 
 from core import Scenario, SceneState
@@ -59,11 +60,17 @@ class ChairmanEnv:
                  decimation=4, observation_fields=DEFAULT_OBSERVATIONS,
                  chair_name="chair", chair_link="base_link",
                  hand_link="right_hand_palm_link", simulation=None, walker=None, auto_reset=True,
-                 reward_config=None):
+                 reward_config=None, action_rate_limits=None):
         if type(decimation) is not int or decimation < 1:
             raise ValueError("decimation must be a positive integer")
         if type(auto_reset) is not bool:
             raise ValueError("auto_reset must be boolean")
+        if action_rate_limits is not None and (
+            not isinstance(action_rate_limits, (tuple, list)) or len(action_rate_limits) != 4
+            or any(type(rate) not in (int, float) or not isfinite(rate) or rate <= 0
+                   for rate in action_rate_limits)
+        ):
+            raise ValueError("action_rate_limits must contain four positive finite rates for upper joints, vx, vy and yaw")
         self.scenario = scenario
         self.auto_reset = auto_reset
         self.include_contacts = False
@@ -108,8 +115,14 @@ class ChairmanEnv:
             low = torch.cat((torch.tensor(lower[12:], device=self.device), -max_command))
             high = torch.cat((torch.tensor(upper[12:], device=self.device), max_command))
             self.action_space = ContinuousSpace((self.num_actions,), low, high)
-            self.previous_action = torch.zeros(self.num_envs, self.num_actions, device=self.device)
-            self.last_joint_targets = self.state.robot.joints.position.clone()
+            self._max_action_delta = None
+            if action_rate_limits is not None:
+                upper_rate, *command_rates = action_rate_limits
+                self._max_action_delta = low.new_tensor(
+                    [upper_rate] * len(UPPER_JOINT_NAMES) + command_rates) * self.control_dt
+            self.previous_action = low.new_empty((self.num_envs, self.num_actions))
+            self.last_joint_targets = torch.empty_like(self.state.robot.joints.position)
+            self.reset_action_history(slice(None), self.state.robot.joints.position)
             self.episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
             self.reset_generation = torch.zeros_like(self.episode_steps)
             self.checker = StageChecker(scenario,self.device,control_dt=self.control_dt)
@@ -170,6 +183,15 @@ class ChairmanEnv:
         """Body-frame [vx, vy, yaw_rate] -> 12 leg joint angles."""
         return self.walker.walk(command, self.state.robot)
 
+    def reset_action_history(self, env_ids, joint_targets):
+        """Start a fresh command from the reset pose and zero walking command."""
+        self.last_joint_targets[env_ids] = joint_targets
+        self.previous_action[env_ids] = 0
+        if self._max_action_delta is not None:
+            upper = joint_targets.index_select(1, self._upper_indices)
+            self.previous_action[env_ids, :-3] = upper.clamp(
+                self.action_space.low[:-3], self.action_space.high[:-3])
+
     @torch.no_grad()
     def step(self, actions: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         actions = torch.as_tensor(actions, dtype=torch.float32, device=self.device)
@@ -177,6 +199,10 @@ class ChairmanEnv:
         if actions.shape != expected or not torch.isfinite(actions).all():
             raise ValueError(f"Network output must be finite with shape {expected}")
         actions = torch.maximum(torch.minimum(actions, self.action_space.high), self.action_space.low)
+        previous_actions = self.previous_action.clone()
+        if self._max_action_delta is not None:
+            actions = actions.clamp(previous_actions - self._max_action_delta,
+                                    previous_actions + self._max_action_delta)
         reward_previous_state = self.state
         reward_generation = self.reset_generation.clone()
         previous_joint_targets = self.last_joint_targets.clone() if self.include_reward_joint_targets else None
@@ -191,7 +217,6 @@ class ChairmanEnv:
             self.sim.step()
         self.state = self.sim.get_state(include_contacts=self.include_contacts,
                                         include_link_inertials=self.include_link_inertials)
-        previous_actions = self.previous_action.clone()
         self.previous_action.copy_(actions)
         self.last_joint_targets.copy_(targets)
         self.episode_steps += 1

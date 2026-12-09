@@ -85,6 +85,10 @@ class Env:
     def get_observations(self):
         return torch.cat((self.state.robot.position,self.state.stage[:,None].float()),-1)
 
+    def reset_action_history(self, ids, joint_targets):
+        self.previous_action[ids] = 0
+        self.last_joint_targets[ids] = joint_targets
+
     def capture_snapshot(self,ids):
         return {"position":self.state.robot.position[ids].clone(),
                 "velocity":self.state.robot.linear_velocity[ids].clone(),

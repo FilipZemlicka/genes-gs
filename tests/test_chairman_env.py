@@ -98,6 +98,33 @@ class FakeWalker:
         self.reset_ids = ids.clone()
 
 
+def test_action_rate_limits_start_from_each_reset_pose_and_apply_to_walking_commands():
+    sim, walker = FakeSimulation(), FakeWalker()
+    env = ChairmanEnv(scenario(), simulation=sim, walker=walker,
+                      action_rate_limits=[4., 1.5, 1.5, 3.])
+    scene = sim.get_state()
+    waist = "waist_yaw_joint"
+    joint_index = scene.robot.joints.names.index(waist)
+    action_index = env.action_names.index(waist)
+    scene.robot.joints.position[:, joint_index] = torch.tensor([.6, -.4])
+    obs, _ = env.reset(scene=scene)
+    torch.testing.assert_close(obs[:, env.observation_slices["previous_action"]][:, action_index],
+                               torch.tensor([.6, -.4]))
+    action = env.action_space.high.expand(2, -1).clone()
+    action[1] = env.action_space.low
+    env.step(action)
+    torch.testing.assert_close(walker.calls[-1], torch.tensor([[.03, .03, .06], [-.03, -.03, -.06]]))
+    torch.testing.assert_close(sim.targets[:, joint_index], torch.tensor([.68, -.48]))
+    torch.testing.assert_close(sim.targets[:, env._leg_indices],
+                               torch.arange(12).float().expand(2, -1) / 100)
+    torch.testing.assert_close(env.last_step_info["actions"], env.previous_action)
+
+    env.reset(scene=scene, env_ids=[0])
+    env.step(action)
+    torch.testing.assert_close(walker.calls[-1], torch.tensor([[.03, .03, .06], [-.06, -.06, -.12]]))
+    torch.testing.assert_close(sim.targets[:, joint_index], torch.tensor([.68, -.56]))
+
+
 def test_env_contract_action_mapping_substeps_and_moving_chair_observation():
     sim, walker = FakeSimulation(), FakeWalker()
     env = ChairmanEnv(scenario(), simulation=sim, walker=walker)

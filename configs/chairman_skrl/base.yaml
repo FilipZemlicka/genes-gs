@@ -55,42 +55,5 @@ environment:
   enable_disk_save: false
   disk_save_probability: 0.01
   snapshot_directory: outputs/snapshots/chairman_skrl
-training:
-  model_name: g1_skrl_ippo
-  iterations: 1000
-  rollout_steps: 32
-  save_interval: 50
-  tensorboard: true
-  checkpoint: null
-evaluation:
-  model_directory: outputs/chairman_skrl/REPLACE_WITH_TRAINING_RUN
-  checkpoint_pattern: checkpoint_*.pt
-  episodes: 64
-  total_step_cap: 5000
-  count_timeouts_as_failures: true
-  reward_aggregation: sum
-  seed: 1
-  output_directory: null
-video:
-  checkpoint: checkpoint_000000102400.pt
-  output: null
-  view: third_person
-  seconds: 20.0
-  stop_on_done: true
-  fps: 25
-  camera: evaluation
-  width: null  # optional override for the selected camera
-  height: null
-  fov: null
-  robot:
-    link: head_link
-    position_offset:
-    - 0.12
-    - 0.0
-    - 0.5
-    look_at_offset:
-    - 1.12
-    - 0.0
-    - 0.25
 extends:
 - chairman_skrl/policy.yaml

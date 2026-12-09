@@ -18,6 +18,7 @@ from utils.evaluation import discover_checkpoints, evaluate_checkpoint, write_ev
 from utils.tensorboard import TrainingTensorBoard
 from utils.training_console import TrainingConsole
 from utils.video import FFmpegVideoWriter, select_video_camera, update_evaluation_camera
+from utils.video_table import JointPositionWindow
 
 
 def project_path(value):
@@ -37,38 +38,48 @@ def seed_all(seed):
 
 def load_run_config(name, overrides=()):
     cfg = read_yaml_config(name, overrides)
-    if cfg.get("mode") not in ("train", "eval", "eval_video") or cfg.get("task") != "chairman":
+    mode = cfg.get("mode")
+    mode_sections = {"train": ("training",), "eval": ("evaluation",), "eval_video": ("evaluation", "video")}
+    if mode not in mode_sections or cfg.get("task") != "chairman":
         raise ValueError("Run configs require task: chairman and mode: train/eval/eval_video")
+    for section in ("environment", *mode_sections[mode]):
+        if section not in cfg:
+            raise ValueError(f"{mode} requires a {section} section")
     for section, keys in (("environment", ("num_envs", "decimation")), ("training", ("iterations", "rollout_steps", "save_interval")),
                           ("evaluation", ("episodes", "total_step_cap")), ("video", ("fps",))):
+        if section not in cfg:
+            continue
         for key in keys:
             value = cfg[section][key]
             if type(value) is not int or value < 1:
                 raise ValueError(f"{section}.{key} must be a positive integer")
-    video = cfg["video"]
-    if video["view"] not in ("robot", "third_person"):
-        raise ValueError("video.view must be robot or third_person")
-    if any(value is not None and (type(value) is not int or value < 2 or value % 2)
-           for value in (video.get("width"), video.get("height"))):
-        raise ValueError("Video width/height overrides must be positive even integers")
-    if not isfinite(video["seconds"]) or video["seconds"] <= 0:
-        raise ValueError("video.seconds must be finite and positive")
+    if "video" in cfg:
+        video = cfg["video"]
+        if video["view"] not in ("robot", "third_person"):
+            raise ValueError("video.view must be robot or third_person")
+        if type(video.get("table", False)) is not bool:
+            raise ValueError("video.table must be boolean")
+        if any(value is not None and (type(value) is not int or value < 2 or value % 2)
+               for value in (video.get("width"), video.get("height"))):
+            raise ValueError("Video width/height overrides must be positive even integers")
+        if not isfinite(video["seconds"]) or video["seconds"] <= 0:
+            raise ValueError("video.seconds must be finite and positive")
+        if type(video["stop_on_done"]) is not bool:
+            raise ValueError("video.stop_on_done must be boolean")
     dt = cfg["environment"]["dt"]
     if isinstance(dt,bool) or not isinstance(dt,(int,float)) or not isfinite(dt) or dt<=0:
         raise ValueError("environment.dt must be finite and positive")
     control_dt = dt * cfg["environment"]["decimation"]
     if all(abs(control_dt-period)>1e-8 for period in (.02,.05)):
         raise ValueError("environment.dt * decimation must be 0.02 s (50 Hz) or 0.05 s (20 Hz)")
-    for section, keys in (("evaluation", ("count_timeouts_as_failures",)), ("video", ("stop_on_done",))):
-        for key in keys:
-            if type(cfg[section][key]) is not bool:
-                raise ValueError(f"{section}.{key} must be boolean")
-    if type(cfg["training"].get("tensorboard", True)) is not bool:
+    if "evaluation" in cfg and type(cfg["evaluation"]["count_timeouts_as_failures"]) is not bool:
+        raise ValueError("evaluation.count_timeouts_as_failures must be boolean")
+    if type(cfg.get("training", {}).get("tensorboard", True)) is not bool:
         raise ValueError("training.tensorboard must be boolean")
     # Video always uses one world, even if the user inherited a larger training batch.
-    if cfg["mode"] == "eval_video":
+    if mode == "eval_video":
         cfg["environment"]["num_envs"] = 1
-    if cfg["mode"] != "train":
+    if mode != "train":
         cfg["environment"].update(reset_curriculum=False,enable_disk_load=False,enable_disk_save=False)
     return cfg
 
@@ -76,8 +87,8 @@ def load_run_config(name, overrides=()):
 def make_run_scenario(cfg):
     from main import make_scenario
     args = dict(cfg["environment"])
-    video = cfg["video"]
     if cfg["mode"] == "eval_video":
+        video = cfg["video"]
         cameras = args.get("cameras")
         if cameras is None:
             cameras = read_yaml_config("chairman/base")["environment"]["cameras"]
@@ -248,18 +259,33 @@ def record_video(env, policy, settings, output):
     # represented by an integer number of control steps between frames.
     total_frames = max(1,ceil(settings["seconds"]*settings["fps"]))
     frame_index = 1  # the first frame is recorded at t=0
+    stage_steps = [0] * env.scenario.num_stages
+    elapsed = 0.
+    table = None
     def frame():
         update_evaluation_camera(env,settings)
         state = env.sim.get_camera_state(settings.get("camera", "evaluation"),render=True)
         return state.rgb.numpy()
 
-    first_frame = frame()
-    height, width = first_frame.shape[:2]
-    with FFmpegVideoWriter(output,width=width,height=height,fps=settings["fps"]) as writer:
+    def update_table():
+        if table is not None:
+            table.update(env.state.robot.joints.position[0], env.last_joint_targets[0])
+
+    with ExitStack() as stack:
+        if settings.get("table", False):
+            table = stack.enter_context(JointPositionWindow(
+                env.action_names[:-3], env.state.robot.joints.names,
+                env.action_space.low[:-3], env.action_space.high[:-3]))
+        update_table()
+        first_frame = frame()
+        height, width = first_frame.shape[:2]
+        writer = stack.enter_context(FFmpegVideoWriter(output,width=width,height=height,fps=settings["fps"]))
         writer.add(first_frame)
         for step in range(steps):
+            stage_steps[int(env.state.stage[0])] += 1
             actions, _ = policy.act(obs,deterministic=True)
             obs, _ = env.step(actions)
+            update_table()
             done = bool(env.last_step_info["done"][0])
             elapsed = (step+1)*env.control_dt
             end_frame = min(total_frames, int((elapsed+1e-9)*settings["fps"])+1)
@@ -270,8 +296,15 @@ def record_video(env, policy, settings, output):
                 frame_index = end_frame
             elif done and settings["stop_on_done"]:
                 writer.add(frame())
+                frame_index += 1
             if done and settings["stop_on_done"]:
-                print(f"Recording stopped at {(step+1)*env.control_dt:.2f} s of "
+                print(f"Recording stopped at {elapsed:.2f} s of "
                       f"{settings['seconds']:g} s: episode ended and video.stop_on_done=true. "
                       "Set video.stop_on_done=false to continue recording across episode resets.",flush=True)
                 break
+    print(f"Video timing: {elapsed:.2f} s simulated at {1/env.control_dt:g} Hz, "
+          f"{frame_index/settings['fps']:.2f} s encoded "
+          f"({frame_index} frames at {settings['fps']} FPS).", flush=True)
+    print("Simulated time by stage: " + ", ".join(
+        f"{stage}: {count*env.control_dt:.2f} s" for stage, count in enumerate(stage_steps)),
+        flush=True)

@@ -186,6 +186,9 @@ Při vyšším FPS se aktuální obraz podle potřeby opakuje, aby délka videa
 odpovídala simulačnímu času. Výchozí `stop_on_done: true` skončí na první
 terminaci/úspěchu a zaznamená koncový stav bez resetu. Při `false` zaznamenává
 opakované epizody do časového limitu. Vyžaduje se `ffmpeg`.
+Volba `video.table=true` otevře během evaluace samostatné okno kloubů
+horní části těla. Zelená výplň ukazuje aktuální úhel a červená čárka cíl
+předaný simulátoru. Okno vyžaduje Tkinter a grafickou relaci.
 
 Staré náhodné demo zůstává dostupné jako `python main.py --headless --seconds 5`.
 Přepínače dema (například `--num-envs`) nepoužívej pro config režimy; zde patří

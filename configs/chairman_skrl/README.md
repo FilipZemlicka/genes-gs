@@ -11,14 +11,15 @@ evaluaci i video. Všechny jeho YAML konfigurace jsou v této složce:
 
 | Soubor | Obsah |
 | --- | --- |
-| `base.yaml` | Scéna, curriculum, délka rolloutů, ukládání a nastavení evaluace/videa |
-| `policy.yaml` | Šest sítí, jejich pozorování, IPPO hyperparametry a přepsání rewardů |
-| `train.yaml` | Trénink |
-| `eval.yaml` | Evaluace všech checkpointů |
-| `video.yaml` | Video jednoho checkpointu, vždy jeden env |
+| `base.yaml` | Společná scéna, simulace, curriculum a cesta k výstupům |
+| `policy.yaml` | Šest sítí, jejich pozorování, řízení a hyperparametry IPPO |
+| `train.yaml` | Trénink, ukládání checkpointů a váhy rewardů |
+| `eval.yaml` | Adresář checkpointů a nastavení evaluace |
+| `video.yaml` | Výběr checkpointu, nastavení videa a živý panel kloubů |
 
-Fyzické parametry robota nadále určuje `configs/g1.py`. YAML `extends` se
+Fyzické parametry robota určuje `configs/g1.py` a profil v `policy.control`. YAML `extends` se
 počítá od `configs/`, ostatní relativní cesty od kořene projektu.
+`video.yaml` dědí adresář checkpointů z `eval.yaml`.
 
 ## Spuštění
 
@@ -87,6 +88,20 @@ jednotlivé politiky je mohou přepsat například přes
 `policy.policies.walking.learning_rate`. `time_limit_bootstrap` musí zůstat
 `true`, aby se při časovém limitu použila hodnota koncového stavu a oddělily epizody.
 
+Nové běhy používají Kp/Kd z profilu `unitree_rl_lab` pro rotaci pasu (200/5),
+ramena a lokty (40/1). Náklony pasu používají 300/3 pro stabilitu chůze.
+`policy.control.action_rate_limits`
+udává maximální rychlost změny cílového úhlu horních kloubů (4 rad/s) a
+maximální zrychlení povelů `vx`, `vy` a `yaw_rate` (1,5 m/s², 1,5 m/s²
+a 3 rad/s²). Povely po omezení vstupují do původního modelu chůze.
+Pokračování tréninku, evaluace i video použijí řízení uložené v checkpointu.
+Starší checkpointy používají původní parametry.
+
+Váhy rewardů upravíš v `train.yaml` pod `policy.reward_weights`. Každá policy má
+vlastní seznam aktivních rewardů a váha `0.0` daný reward vypne. Pro jednorázovou
+změnu lze použít třeba `policy.reward_weights.left_arm.PolicyDeltaAction_left_arm=-0.05`.
+Checkpoint si ukládá váhy pro evaluaci a pokračování tréninku.
+
 Výsledky vzniknou v `outputs/chairman_skrl/g1_skrl_ippo_<čas>/`: konfigurace,
 `metrics.jsonl` s per-policy reward/loss, číslované `.pt` checkpointy a
 [TensorBoard metriky](../README.md#tensorboard) v podsložce `tensorboard/`.
@@ -119,6 +134,10 @@ sdílený formát `eval_ppo_*.csv/png`; `evaluation.episodes` je omezené počte
 Video používá Genesis RGB renderer a vyžaduje `ffmpeg`; výchozí umístění je
 `MUJ_BEH/videos/`. `headless` nebrání záznamu. `video.stop_on_done=true` ukončí
 video na prvním konci epizody; `false` zaznamenává opakované epizody.
+Volba `video.table=true` otevře během evaluace samostatné okno se všemi
+31 horními klouby. Zelená výplň zobrazuje aktuální úhel v rozsahu kloubu
+a červená čárka cíl předaný simulátoru. Okno vyžaduje Tkinter a grafickou
+relaci. Můžeš ho zavřít během běhu a záznam MP4 bude pokračovat.
 
 ## Propojení
 

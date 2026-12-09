@@ -28,10 +28,11 @@ def cpu_threads():
     torch.set_num_threads(original)
 
 
-def tiny_config():
-    cfg = load_config('chairman_skrl/train', [
+def tiny_config(config='train'):
+    cfg = load_config(f'chairman_skrl/{config}', [
         'environment.backend=cpu', 'environment.headless=true', 'environment.num_envs=2'])
-    cfg['training'].update(iterations=1, rollout_steps=2, save_interval=1)
+    if config == 'train':
+        cfg['training'].update(iterations=1, rollout_steps=2, save_interval=1)
     cfg['policy']['ippo'].update(learning_epochs=1, mini_batches=1)
     for settings in cfg['policy']['policies'].values():
         settings.update(actor_hidden_dims=[8], critic_hidden_dims=[8])
@@ -75,6 +76,32 @@ def environment(cfg=None, **kwargs):
     from utils.experiment import make_run_scenario
     cfg = tiny_config() if cfg is None else cfg
     return factory(make_run_scenario(cfg), policy_config=cfg['policy'], **kwargs)
+
+
+def test_training_reward_weights_apply_yaml_and_cli_edits():
+    cfg = tiny_config()
+    expected = {policy: {term: weight for term, weight in weights.items() if weight != 0}
+                for policy, weights in cfg['policy']['reward_weights'].items()}
+    assert environment(cfg).core.reward_manager.weights == expected
+
+    edited = load_config('chairman_skrl/train', [
+        'environment.backend=cpu', 'environment.num_envs=2',
+        'policy.reward_weights.left_arm.PolicyDeltaAction_left_arm=-0.05',
+        'policy.reward_weights.waist.WaistVelocityPenalty=0.0',
+    ])
+    expected['left_arm']['PolicyDeltaAction_left_arm'] = -.05
+    expected['waist'].pop('WaistVelocityPenalty')
+    assert environment(edited).core.reward_manager.weights == expected
+
+
+@pytest.mark.parametrize('config, sections', [
+    ('train', {'training'}),
+    ('eval', {'evaluation'}),
+    ('video', {'evaluation', 'video'}),
+])
+def test_skrl_run_config_contains_its_mode_settings(config, sections):
+    cfg = load_config(f'chairman_skrl/{config}')
+    assert cfg.keys() & {'training', 'evaluation', 'video'} == sections
 
 
 def test_adapter_six_agent_shapes_latent_actions_and_single_physics_step():
@@ -184,29 +211,45 @@ def test_timeout_bootstrap_uses_terminal_values_and_does_not_mutate_env_rewards(
 
 
 def test_config_cli_and_full_train_resume_eval_pipeline(tmp_path, capsys):
+    from configs.g1 import G1_CONFIG, LEG_JOINT_NAMES
+
+    def control_factory(scenario, **options):
+        assert scenario.robot.kp['waist_yaw_joint'] == 200.
+        for joint in ('waist_roll_joint', 'waist_pitch_joint'):
+            assert scenario.robot.kp[joint] == G1_CONFIG.kp[joint]
+            assert scenario.robot.kd[joint] == G1_CONFIG.kd[joint]
+        assert scenario.robot.kp['left_shoulder_pitch_joint'] == 40.
+        assert scenario.robot.kd['right_elbow_joint'] == 1.
+        for joint in LEG_JOINT_NAMES:
+            assert scenario.robot.kp[joint] == G1_CONFIG.kp[joint]
+            assert scenario.robot.kd[joint] == G1_CONFIG.kd[joint]
+        assert options['action_rate_limits'] == [4., 1.5, 1.5, 3.]
+        return factory(scenario, **options)
+
     cfg = tiny_config()
     cfg['output_directory'] = str(tmp_path)
-    directory = run(cfg, env_factory=factory)
+    directory = run(cfg, env_factory=control_factory)
     console = capsys.readouterr().out
     assert 'Actor loss' in console and 'Critic loss' in console
     assert 'Last checkpoint checkpoint_000000000004.pt' in console
     checkpoint = directory / 'checkpoint_000000000004.pt'
     assert checkpoint.is_file() and (directory / 'metrics.jsonl').is_file()
+    assert checkpoint_metadata(checkpoint)['policy_config']['reward_weights'] == cfg['policy']['reward_weights']
     assert len(json.loads((directory / 'metrics.jsonl').read_text())['policies']) == 6
     events = EventAccumulator(str(directory / 'tensorboard')).Reload()
     assert events.Scalars('policies/walking/reward_mean')[0].step == 4
     assert events.Scalars('policies/walking/latent_action_std')[0].value > 0
     cfg['training']['checkpoint'] = str(checkpoint)
-    resumed = run(cfg, env_factory=factory)
+    cfg['policy'].pop('control')
+    resumed = run(cfg, env_factory=control_factory)
     assert (resumed / 'checkpoint_000000000008.pt').is_file()
     events = EventAccumulator(str(resumed / 'tensorboard')).Reload()
     assert events.Scalars('training/update')[0].value == 2
     assert events.Scalars('training/update')[0].step == 8
-    evaluation = tiny_config()
-    evaluation['mode'] = 'eval'
-    evaluation['environment']['reset_curriculum'] = False
+    evaluation = tiny_config('eval')
     evaluation['evaluation'].update(model_directory=str(resumed), episodes=2, total_step_cap=2)
-    output = run(evaluation, env_factory=factory)
+    evaluation['policy'].pop('control')
+    output = run(evaluation, env_factory=control_factory)
     assert (output / 'eval_ppo_summary.csv').is_file()
     assert (output / 'eval_ppo_episodes.csv').is_file()
     assert len(list(output.glob('*.png'))) == 6
@@ -227,8 +270,7 @@ def test_video_path_loads_checkpoint_and_records_new_policy_outputs(tmp_path, mo
     policy = SkrlIPPO(env, cfg['policy'], rollout_steps=2)
     checkpoint = tmp_path / 'checkpoint_000000000000.pt'
     policy.save(checkpoint)
-    cfg['mode'] = 'eval_video'
-    cfg['environment']['num_envs'] = 1
+    cfg = tiny_config('video')
     cfg['evaluation']['model_directory'] = str(tmp_path)
     cfg['video'].update(checkpoint=checkpoint.name, output=str(tmp_path / 'video.mp4'))
     from policy.skrl import run as module
@@ -297,13 +339,14 @@ def test_debug_bypasses_policy_and_learning(monkeypatch):
                 torch.testing.assert_close(value, before[name][role][key], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize('mode', ['train', 'eval', 'eval_video'])
-def test_debug_runner_requires_no_checkpoint(mode, tmp_path, monkeypatch):
-    cfg = tiny_config()
-    cfg.update(debug=True, mode=mode, output_directory=str(tmp_path))
-    cfg['training']['checkpoint'] = '/nonexistent/checkpoint.pt'
-    cfg['environment']['reset_curriculum'] = False
-    cfg['evaluation'].update(episodes=2, total_step_cap=2)
+@pytest.mark.parametrize('config', ['train', 'eval', 'video'])
+def test_debug_runner_requires_no_checkpoint(config, tmp_path, monkeypatch):
+    cfg = tiny_config(config)
+    cfg.update(debug=True, output_directory=str(tmp_path))
+    if config == 'train':
+        cfg['training']['checkpoint'] = '/nonexistent/checkpoint.pt'
+    if config == 'eval':
+        cfg['evaluation'].update(episodes=2, total_step_cap=2)
     from policy.skrl import run as module
     def record(core, policy, settings, output):
         obs, _ = core.reset()
@@ -314,14 +357,14 @@ def test_debug_runner_requires_no_checkpoint(mode, tmp_path, monkeypatch):
     monkeypatch.setattr(module, 'record_video', record)
     monkeypatch.setattr(module.shutil, 'which', lambda _: '/usr/bin/ffmpeg')
     output = run(cfg, env_factory=factory)
-    if mode == 'train':
+    if config == 'train':
         assert not list(output.glob('*.pt'))
         row = json.loads((output / 'metrics.jsonl').read_text())
         assert row['update'] == 0 and row['env_steps'] == 4
         events = EventAccumulator(str(output / 'tensorboard')).Reload()
         assert events.Scalars('policies/walking/reward_mean')[0].step == 4
         assert 'policies/walking/policy_loss' not in events.Tags()['scalars']
-    elif mode == 'eval':
+    elif config == 'eval':
         assert (output / 'eval_ppo_summary.csv').is_file()
     else:
         assert output.read_bytes() == b'debug-video'
@@ -336,16 +379,15 @@ def test_genesis_training_evaluation_and_video(request, tmp_path):
     directory = run(cfg)
     checkpoint = directory / 'checkpoint_000000000004.pt'
     assert checkpoint_metadata(checkpoint)['updates'] == 1
-    evaluation = deepcopy(cfg)
-    evaluation['mode'] = 'eval'
-    evaluation['environment']['reset_curriculum'] = False
+    evaluation = tiny_config('eval')
+    evaluation['environment'].update(backend='cuda', stage_time_limits=[.03] * 6)
     evaluation['evaluation'].update(model_directory=str(directory), episodes=2, total_step_cap=2)
     assert len(list(run(evaluation).glob('*.png'))) == 6
     for view in ('third_person', 'robot'):
-        video = deepcopy(evaluation)
-        video['mode'] = 'eval_video'
-        video['environment']['num_envs'] = 1
-        video['video'].update(checkpoint=checkpoint.name, view=view, seconds=.06, width=64, height=64)
+        video = tiny_config('video')
+        video['environment'].update(backend='cuda', stage_time_limits=[.03] * 6)
+        video['evaluation']['model_directory'] = str(directory)
+        video['video'].update(checkpoint=checkpoint.name, view=view, seconds=.06, width=64, height=64, table=False)
         path = run(video)
         probe = subprocess.run(
             ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',

@@ -161,8 +161,7 @@ class StageResetCurriculum:
                 scene = self._stage0_targets
             env.sim.reset(scene,env_ids=initial_ids,return_state=False)
             env.walker.reset(initial_ids)
-            env.previous_action[initial_ids] = 0
-            env.last_joint_targets[initial_ids] = scene.robot.joints.position[initial_ids]
+            env.reset_action_history(initial_ids, scene.robot.joints.position[initial_ids])
             env.sim.set_stage(initial_ids,0)
         for stage in range(1,self.scenario.num_stages):
             selected = ids[stages == stage]

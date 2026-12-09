@@ -3,7 +3,10 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import sys
 
+import numpy as np
+import PIL
 import pytest
 import torch
 import yaml
@@ -45,6 +48,7 @@ def test_video_duration_across_episode_termination(monkeypatch,capsys,stop_on_do
     monkeypatch.setattr(experiment,'FFmpegVideoWriter',Writer)
     monkeypatch.setattr(experiment,'update_evaluation_camera',lambda *args: None)
     env = SimpleNamespace(control_dt=control_dt,steps=0,last_step_info={},
+        scenario=SimpleNamespace(num_stages=1), state=SimpleNamespace(stage=torch.zeros(1, dtype=torch.long)),
         reset=lambda **kwargs: (torch.zeros(1,1), {'waist': torch.zeros(1)}),
         sim=SimpleNamespace(get_camera_state=lambda *args,**kwargs:
                             SimpleNamespace(rgb=torch.zeros(2,2,3,dtype=torch.uint8))))
@@ -54,7 +58,7 @@ def test_video_duration_across_episode_termination(monkeypatch,capsys,stop_on_do
         return torch.zeros(1,1), {'waist': torch.zeros(1)}
     env.step=step
     policy=SimpleNamespace(act=lambda *args,**kwargs: (torch.zeros(1,1),{}))
-    settings=dict(fps=fps,seconds=.4,width=2,height=2,stop_on_done=stop_on_done)
+    settings=dict(fps=fps,seconds=.4,width=2,height=2,stop_on_done=stop_on_done,table=False)
     experiment.record_video(env,policy,settings,Path('unused.mp4'))
     expected_steps=1 if stop_on_done else round(settings['seconds']/control_dt)
     assert env.steps==expected_steps
@@ -63,7 +67,113 @@ def test_video_duration_across_episode_termination(monkeypatch,capsys,stop_on_do
         assert len(frames)/fps==pytest.approx(env.steps*control_dt)
     else:
         assert len(frames)>=2
+    assert all(frame.shape == (2, 2, 3) for frame in frames)
     assert ('Recording stopped' in capsys.readouterr().out)==stop_on_done
+
+
+def test_video_table_shows_applied_targets_and_feedback_in_joint_order(monkeypatch, tmp_path):
+    from configs.g1 import G1_CONFIG, UPPER_JOINT_NAMES
+    from utils import experiment
+    from utils.video_table import JointPositionTable
+
+    frames = []
+    panels = []
+    closed = []
+
+    class Window:
+        def title(self, *_):
+            pass
+
+        def resizable(self, *_):
+            pass
+
+        def protocol(self, name, callback):
+            assert name == "WM_DELETE_WINDOW"
+            self.close_callback = callback
+
+        def update(self):
+            if len(panels) == 2:
+                self.close_callback()
+
+        def destroy(self):
+            closed.append(True)
+
+    photo = SimpleNamespace(paste=lambda panel: panels.append(np.asarray(panel)))
+    monkeypatch.setitem(sys.modules, "tkinter", SimpleNamespace(
+        Tk=Window, TclError=RuntimeError, Label=lambda *_, **__: SimpleNamespace(pack=lambda: None)))
+    monkeypatch.setattr(PIL, "ImageTk", SimpleNamespace(PhotoImage=lambda *_, **__: photo), raising=False)
+
+    class Writer:
+        def __init__(self, path, *, width, height, fps):
+            self.shape = (height, width, 3)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def add(self, frame):
+            assert frame.shape == self.shape
+            frames.append(frame)
+
+    monkeypatch.setattr(experiment, "FFmpegVideoWriter", Writer)
+    camera = torch.full((64, 96, 3), 123, dtype=torch.uint8)
+    names = tuple(reversed(G1_CONFIG.joint_names))
+    position = torch.zeros(1, len(names))
+    joints = SimpleNamespace(names=names, position=position)
+    yaw = names.index("waist_yaw_joint")
+    lower = [G1_CONFIG.joint_lower_limits[name] for name in UPPER_JOINT_NAMES]
+    upper = [G1_CONFIG.joint_upper_limits[name] for name in UPPER_JOINT_NAMES]
+    env = SimpleNamespace(
+        control_dt=.02, scenario=SimpleNamespace(num_stages=1),
+        state=SimpleNamespace(stage=torch.zeros(1, dtype=torch.long), robot=SimpleNamespace(joints=joints)),
+        sim=SimpleNamespace(get_camera_state=lambda *_, **__: SimpleNamespace(rgb=camera)),
+        action_names=UPPER_JOINT_NAMES + ("vx", "vy", "yaw_rate"),
+        action_space=SimpleNamespace(low=torch.tensor(lower + [-.8, -.5, -1.57]),
+                                     high=torch.tensor(upper + [.8, .5, 1.57])),
+        last_joint_targets=position.clone(),
+        reset=lambda **_: (None, {}),
+    )
+
+    steps = 0
+
+    def step(_):
+        nonlocal steps
+        steps += 1
+        position[0, yaw] = lower[0] + .25 * (upper[0] - lower[0])
+        env.last_joint_targets[0, yaw] = lower[0] + .75 * (upper[0] - lower[0])
+        env.last_step_info = {"done": torch.tensor([steps == 3])}
+        return None, {}
+
+    env.step = step
+    policy = SimpleNamespace(act=lambda *_, **__: (torch.zeros(1, len(env.action_names)), {}))
+    settings = dict(view="third_person", fps=25, seconds=.16, stop_on_done=True, table=True)
+    experiment.record_video(env, policy, settings, tmp_path / "table.mp4")
+
+    assert steps == 3 and closed == [True]
+    assert len(frames) == 3
+    for frame in frames:
+        np.testing.assert_array_equal(frame, camera.numpy())
+    initial, final = panels
+    target_color, actual_color = JointPositionTable._TARGET, JointPositionTable._ACTUAL
+    initial_rows = np.all(initial[64:] == target_color, axis=-1).any(axis=1)
+    assert np.count_nonzero(initial_rows & ~np.r_[False, initial_rows[:-1]]) == len(UPPER_JOINT_NAMES)
+    row = final[73]
+    track_left, track_right = JointPositionTable._BAR_LEFT, JointPositionTable._BAR_RIGHT
+    assert tuple(row[track_left + 12]) == actual_color
+    assert tuple(row[(track_left + track_right) // 2]) != actual_color
+    target_x = round(track_left + .75 * (track_right - track_left))
+    assert tuple(row[target_x]) == target_color
+
+
+@pytest.mark.parametrize("name, default", [("chairman_skrl/video", True), ("chairman/eval_ppo_video", False)])
+def test_video_table_config_accepts_only_booleans(name, default):
+    assert load_run_config(name)['video']['table'] is default
+    assert load_run_config(name, ['video.table=true'])['video']['table'] is True
+    assert load_run_config(name, ['video.table=false'])['video']['table'] is False
+    with pytest.raises(ValueError, match=r'video\.table'):
+        load_run_config(name, ['video.table=1'])
 
 
 def test_config_modes_and_forced_video_single_world():
@@ -108,7 +218,7 @@ def test_scene_uses_named_yaml_assets_and_cameras(train, video):
     assert scenario.assets[1].pose.position == (1., 2., 3.)
     assert scenario.cameras == ()
 
-    cfg = load_run_config(video, [*overrides, "video.width=64"])
+    cfg = load_run_config(video, [*overrides, "video.width=64", "video.height=null"])
     cfg["environment"]["cameras"]["side"] = dict(enabled=False, height=96, fov=40.,
                                                 up=[0., 1., 0.])
     cfg["video"]["camera"] = "side"

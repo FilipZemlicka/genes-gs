@@ -1,12 +1,14 @@
 """Train, evaluate checkpoints and record video for six skrl IPPO policies."""
 from contextlib import ExitStack
 from copy import deepcopy
+from dataclasses import replace
 import json
 from pathlib import Path
 import shutil
 
 import yaml
 
+from configs.g1 import with_unitree_upper_body_pd
 from policy.layout import ACTION_GROUPS
 from utils.experiment import (load_run_config, make_run_scenario, project_path,
                               record_video, seed_all, stamp)
@@ -22,11 +24,34 @@ def load_config(name='chairman_skrl/train', overrides=()):
     policy = cfg.get('policy', {})
     if policy.get('name') != 'skrl_ippo' or set(policy.get('policies', {})) != set(ACTION_GROUPS):
         raise ValueError('Configuration must contain policy.name: skrl_ippo and six Chairman policies')
-    if cfg['training']['rollout_steps'] < 2:
+    if 'training' in cfg and cfg['training']['rollout_steps'] < 2:
         raise ValueError('training.rollout_steps must be >= 2')
     if policy.get('ippo', {}).get('time_limit_bootstrap') is not True:
         raise ValueError('policy.ippo.time_limit_bootstrap must be true')
+    control = policy.get('control', {})
+    if not isinstance(control, dict) or set(control) - {'pd_profile', 'action_rate_limits'}:
+        raise ValueError('policy.control accepts pd_profile and action_rate_limits')
+    if control.get('pd_profile') not in (None, 'unitree_rl_lab'):
+        raise ValueError('policy.control.pd_profile must be unitree_rl_lab or null')
     return cfg
+
+
+def _resume_policy_matches(saved, requested, num_stages):
+    saved_settings, requested_settings = saved.copy(), requested.copy()
+    for settings in (saved_settings, requested_settings):
+        settings.pop('control', None)
+        settings.pop('reward_weights', None)
+    if saved_settings != requested_settings:
+        return False
+    if saved.get('reward_weights', {}) == requested.get('reward_weights', {}):
+        return True
+
+    # Older checkpoints may rely on the same weights through the task defaults.
+    from task.chairman import rewards
+    from utils.rewards import RewardManager
+
+    return (RewardManager(saved, num_stages, 'cpu', task_module=rewards).weights
+            == RewardManager(requested, num_stages, 'cpu', task_module=rewards).weights)
 
 
 def run(cfg, *, env_factory=None):
@@ -38,7 +63,7 @@ def run(cfg, *, env_factory=None):
     mode = cfg['mode']
     debug = cfg.get('debug', False)
     policy_config = deepcopy(cfg['policy'])
-    rollout_steps = cfg['training']['rollout_steps']
+    rollout_steps = cfg.get('training', {}).get('rollout_steps', 32)
     checkpoint = None
     if debug:
         directory = project_path(cfg['output_directory'])
@@ -49,8 +74,11 @@ def run(cfg, *, env_factory=None):
         if cfg['training']['checkpoint']:
             checkpoint = project_path(cfg['training']['checkpoint'])
             metadata = checkpoint_metadata(checkpoint)
-            if metadata['policy_config'] != policy_config or metadata['rollout_steps'] != rollout_steps:
+            saved_policy = metadata['policy_config']
+            if (metadata['rollout_steps'] != rollout_steps or not _resume_policy_matches(
+                    saved_policy, policy_config, len(cfg['environment']['stage_time_limits']))):
                 raise ValueError('Resume configuration must match the saved policy and rollout_steps')
+            policy_config = saved_policy
     else:
         directory = project_path(cfg['evaluation']['model_directory'])
         if mode == 'eval':
@@ -66,7 +94,11 @@ def run(cfg, *, env_factory=None):
         policy_config = metadata['policy_config']
         rollout_steps = metadata['rollout_steps']
     scenario = make_run_scenario(cfg)
+    control = policy_config.get('control', {})
+    if control.get('pd_profile') == 'unitree_rl_lab':
+        scenario = replace(scenario, robot=with_unitree_upper_body_pd(scenario.robot))
     options = dict(policy_config=policy_config, decimation=cfg['environment']['decimation'],
+                   action_rate_limits=control.get('action_rate_limits'),
                    motion_checkpoint=project_path(cfg['environment']['motion_checkpoint']))
     if debug:
         options.update(debug=True, debug_command=cfg['debug_actions']['command'],
@@ -79,7 +111,7 @@ def run(cfg, *, env_factory=None):
             label = f"{cfg['training']['model_name']}{'_debug' if debug else ''}"
             output = project_path(cfg['output_directory']) / f'{label}_{stamp()}'
             output.mkdir(parents=True, exist_ok=False)
-            (output / 'config.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
+            (output / 'config.yaml').write_text(yaml.safe_dump({**cfg, 'policy': policy_config}, sort_keys=False))
             (output / 'policy_config.yaml').write_text(yaml.safe_dump(policy_config, sort_keys=False))
             if checkpoint is not None:
                 policy.load(checkpoint, training=True)
@@ -116,7 +148,7 @@ def run(cfg, *, env_factory=None):
             output = (project_path(settings['output_directory']) if settings['output_directory']
                       else directory / f'evaluation_{stamp()}')
             output.mkdir(parents=True, exist_ok=False)
-            (output / 'config.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
+            (output / 'config.yaml').write_text(yaml.safe_dump({**cfg, 'policy': policy_config}, sort_keys=False))
             (output / 'policy_config.yaml').write_text(yaml.safe_dump(policy_config, sort_keys=False))
             summaries, episodes = [], []
             for filename_steps, path in checkpoints:
