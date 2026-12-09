@@ -177,7 +177,7 @@ class SkrlIPPO:
             raise RuntimeError('Nonfinite skrl training metrics')
         return metrics
 
-    def save(self, path):
+    def save(self, path, *, distributed_rng_states=None):
         """Native skrl module dictionaries plus versioned run metadata, atomically."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -190,12 +190,17 @@ class SkrlIPPO:
             'rollout_steps': self.rollout_steps, 'updates': self.updates,
             'timesteps': self.timesteps, 'env_steps': self.env_steps,
             'scaler': self.agent.scaler.state_dict(), 'torch_rng_state': torch.get_rng_state(),
-            'cuda_rng_states': torch.cuda.get_rng_state_all() if self.device.type == 'cuda' else [],
+            'cuda_rng_states': [],
         }
+        if distributed_rng_states is not None:
+            payload['_genes_gs']['distributed_rng_states'] = distributed_rng_states
+        if self.device.type == 'cuda':
+            payload['_genes_gs']['cuda_rng_states'] = (
+                [distributed_rng_states[0]['cuda']] if distributed_rng_states is not None else torch.cuda.get_rng_state_all())
         torch.save(payload, temporary)
         temporary.replace(path)
 
-    def load(self, path, *, training=False):
+    def load(self, path, *, training=False, restore_rng=True):
         metadata = checkpoint_metadata(path)
         if metadata['signature'] != self.signature or metadata['policy_config'] != self.config:
             raise ValueError('Checkpoint policy configuration, observations or action bounds do not match')
@@ -212,6 +217,7 @@ class SkrlIPPO:
             metadata['env_steps'], metadata['timesteps'], metadata['updates'])
         if training:
             self.agent.scaler.load_state_dict(metadata['scaler'])
+        if training and restore_rng:
             torch.set_rng_state(metadata['torch_rng_state'])
             if self.device.type == 'cuda' and metadata['cuda_rng_states']:
                 torch.cuda.set_rng_state_all(metadata['cuda_rng_states'])

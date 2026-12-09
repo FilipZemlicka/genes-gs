@@ -104,6 +104,26 @@ def test_skrl_run_config_contains_its_mode_settings(config, sections):
     assert cfg.keys() & {'training', 'evaluation', 'video'} == sections
 
 
+def test_big_train_is_opt_in_and_launches_the_configured_worker_count(monkeypatch):
+    from policy.skrl import distributed
+
+    assert 'distributed' not in load_config('chairman_skrl/train')
+    overrides = ['distributed.num_gpus=3', 'environment.num_envs=15000']
+    big = load_config('chairman_skrl/big_train', overrides)
+    assert big['distributed']['num_gpus'] == 3
+    with pytest.raises(ValueError, match='must be divisible'):
+        load_config('chairman_skrl/big_train', ['environment.num_envs=15001'])
+
+    commands = []
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 3)
+    monkeypatch.setattr(distributed.subprocess, 'call', lambda argv: commands.append(argv) or 0)
+    assert distributed.launch('chairman_skrl/big_train', overrides, 3) == 0
+    assert commands[0][1:6] == ['-m', 'torch.distributed.run', '--standalone', '--nnodes=1', '--nproc-per-node=3']
+    assert commands[0][-3:] == ['chairman_skrl/big_train', *overrides]
+    with pytest.raises(ValueError, match='only 3 CUDA GPUs'):
+        distributed.launch('chairman_skrl/big_train', (), 4)
+
+
 def test_adapter_six_agent_shapes_latent_actions_and_single_physics_step():
     env = environment()
     obs, info = env.reset()

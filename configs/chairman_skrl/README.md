@@ -14,6 +14,7 @@ evaluaci i video. Všechny jeho YAML konfigurace jsou v této složce:
 | `base.yaml` | Společná scéna, simulace, curriculum a cesta k výstupům |
 | `policy.yaml` | Šest sítí, jejich pozorování, řízení a hyperparametry IPPO |
 | `train.yaml` | Trénink, ukládání checkpointů a váhy rewardů |
+| `big_train.yaml` | Společný trénink přes více GPU na jednom stroji |
 | `eval.yaml` | Adresář checkpointů a nastavení evaluace |
 | `video.yaml` | Výběr checkpointu, nastavení videa a živý panel kloubů |
 
@@ -35,6 +36,26 @@ Trénink bez vieweru a kontrola výsledné konfigurace:
 python main_skrl.py chairman_skrl/train environment.num_envs=256 --headless
 python main_skrl.py chairman_skrl/train --print-config
 ```
+
+## Trénink na více GPU
+
+```bash
+python main_skrl.py chairman_skrl/big_train
+```
+
+`big_train.yaml` dědí architekturu a váhy rewardů z `train.yaml`. Nastav v něm
+`distributed.num_gpus` a celkový počet `environment.num_envs`. Výchozích
+15 000 prostředí na dvou GPU se rozdělí na 7 500 na každé kartě. Stejná
+nastavení lze přepsat na příkazové řádce.
+
+Spusť jeden launcher na stroji s alespoň požadovaným počtem viditelných CUDA GPU.
+Launcher spustí `torchrun` a SKRL synchronizuje gradienty všech šesti policies.
+Do jednoho adresáře se ukládají checkpointy a TensorBoard s globálními počítadly
+kroků a FPS. Curriculum má samostatnou banku pro každý proces. Při zapnutých
+diskových snapshotech používá každý proces podadresář `rank_*`.
+Obnova RNG jednotlivých procesů používá distribuovaný checkpoint se stejným
+počtem GPU. Při jiném počtu GPU se použijí seedy odvozené od `environment.seed`.
+Velikost lokálního rolloutu musí být dělitelná počtem minibatchů každé policy.
 
 ## Debug: počáteční póza a chůze bez politiky
 

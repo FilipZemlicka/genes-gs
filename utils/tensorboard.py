@@ -2,6 +2,7 @@
 
 from time import perf_counter
 
+import numpy as np
 import torch
 
 
@@ -12,10 +13,9 @@ STAGE_METRICS = ("samples", "successes", "failures", "timeouts", "truncations",
 class TrainingTensorBoard:
     """Reduce completed steps on the simulation device and log once per rollout."""
 
-    def __init__(self, directory, env):
-        from torch.utils.tensorboard import SummaryWriter
-
+    def __init__(self, directory, env, *, distributed=None):
         self.env = env
+        self.distributed = distributed
         self.stage_ids = torch.arange(env.scenario.num_stages, device=env.device)
         manager = env.reward_manager
         self.term_stages = {
@@ -34,13 +34,18 @@ class TrainingTensorBoard:
         self.stage_totals = [[0, 0] for _ in range(env.scenario.num_stages)]
         self.episode_totals = [[0, 0] for _ in range(env.scenario.num_stages + 1)]
         self.started_at = perf_counter()
-        self.writer = SummaryWriter(str(directory))
+        self.writer = None
+        if distributed is None or distributed.is_primary:
+            from torch.utils.tensorboard import SummaryWriter
+
+            self.writer = SummaryWriter(str(directory))
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
-        self.writer.close()
+        if self.writer is not None:
+            self.writer.close()
 
     def begin_iteration(self):
         self.iteration_start = perf_counter()
@@ -107,12 +112,38 @@ class TrainingTensorBoard:
             data.view(part.shape).tolist()
             for data, part in zip(flat.split([part.numel() for part in parts]), parts)
         ]
+        failures = dict(zip(self.failure_sums, failures))
+        curriculum = self.env.curriculum
+        snapshots = (curriculum.snapshot_counts, curriculum.recorded_counts,
+                     curriculum.disk_saved_counts, curriculum.disk_loaded_counts)
+        samples = self.control_steps * self.env.num_envs
+        workers = 1
+        if self.distributed is not None:
+            rollouts = self.distributed.gather((stages, episodes, actions, terms, failures, snapshots))
+            if not self.distributed.is_primary:
+                return None
+            stages_by_rank, episodes_by_rank, actions_by_rank, terms_by_rank, failures_by_rank, snapshots_by_rank = zip(*rollouts)
+            stages = np.sum(stages_by_rank, axis=0).tolist()
+            episodes = np.sum(episodes_by_rank, axis=0).tolist()
+            # Each worker's action sums are already means over its local batch.
+            actions = np.mean(actions_by_rank, axis=0).tolist()
+            terms = np.sum(terms_by_rank, axis=0).tolist()
+            snapshots = np.sum(snapshots_by_rank, axis=0).tolist()
+            failures = {}
+            for worker_failures in failures_by_rank:
+                for name, counts in worker_failures.items():
+                    if name in failures:
+                        failures[name] = [a + b for a, b in zip(failures[name], counts)]
+                    else:
+                        failures[name] = counts
+            workers = self.distributed.world_size
+            samples *= workers
+        self.snapshot_counts, recorded_counts, disk_saved_counts, disk_loaded_counts = snapshots
         stage_data = dict(zip(STAGE_METRICS, stages))
-        stage_data.update({f"failure_reason/{name}": counts for name, counts in zip(self.failure_sums, failures)})
+        stage_data.update({f"failure_reason/{name}": counts for name, counts in failures.items()})
         episode_data = dict(zip(self.episode_metrics, episodes))
         now = perf_counter()
         elapsed = max(now - self.iteration_start, 1e-9)
-        samples = self.control_steps * self.env.num_envs
         metrics = {
             "training/update": update,
             "training/env_steps": env_steps,
@@ -134,7 +165,7 @@ class TrainingTensorBoard:
         for policy, values in policies.items():
             metrics.update({f"policies/{policy}/{name}": value for name, value in values.items()})
 
-        for stage, count in enumerate(self.env.curriculum.snapshot_counts):
+        for stage, count in enumerate(self.snapshot_counts):
             prefix = f"stages/stage_{stage}"
             values = {name: counts[stage] for name, counts in stage_data.items()}
             successes, failures = values["successes"], values["failures"]
@@ -158,14 +189,14 @@ class TrainingTensorBoard:
             for name, value in values.items():
                 if name not in ("completed_seconds", "successful_seconds"):
                     metrics[f"{prefix}/{name}"] = value
-            curriculum = self.env.curriculum
             snapshot_prefix = f"curriculum/stage_{stage}"
             metrics[f"{snapshot_prefix}/snapshots_in_ram"] = count
-            metrics[f"{snapshot_prefix}/snapshots_recorded"] = curriculum.recorded_counts[stage]
-            metrics[f"{snapshot_prefix}/snapshots_saved_to_disk"] = curriculum.disk_saved_counts[stage]
-            metrics[f"{snapshot_prefix}/snapshots_loaded_from_disk"] = curriculum.disk_loaded_counts[stage]
+            metrics[f"{snapshot_prefix}/snapshots_recorded"] = recorded_counts[stage]
+            metrics[f"{snapshot_prefix}/snapshots_saved_to_disk"] = disk_saved_counts[stage]
+            metrics[f"{snapshot_prefix}/snapshots_loaded_from_disk"] = disk_loaded_counts[stage]
             if stage:
-                metrics[f"{snapshot_prefix}/bank_fill_fraction"] = count / self.env.scenario.snapshot_capacity_per_stage
+                capacity = workers * self.env.scenario.snapshot_capacity_per_stage
+                metrics[f"{snapshot_prefix}/bank_fill_fraction"] = count / capacity
 
         for stage, cumulative in enumerate(self.episode_totals):
             all_stages = stage == len(self.stage_totals)

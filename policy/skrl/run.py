@@ -3,6 +3,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import shutil
 
@@ -33,6 +34,10 @@ def load_config(name='chairman_skrl/train', overrides=()):
         raise ValueError('policy.control accepts pd_profile and action_rate_limits')
     if control.get('pd_profile') not in (None, 'unitree_rl_lab'):
         raise ValueError('policy.control.pd_profile must be unitree_rl_lab or null')
+    if 'distributed' in cfg:
+        from policy.skrl.distributed import validate_config
+
+        validate_config(cfg)
     return cfg
 
 
@@ -55,11 +60,25 @@ def _resume_policy_matches(saved, requested, num_stages):
 
 
 def run(cfg, *, env_factory=None):
+    if 'distributed' in cfg:
+        from policy.skrl.distributed import DistributedRun
+
+        with DistributedRun.from_config(cfg) as distributed:
+            return _run(cfg, env_factory, distributed=distributed)
+    if int(os.environ.get('WORLD_SIZE', '1')) > 1:
+        raise ValueError('Use chairman_skrl/big_train for distributed training')
+    return _run(cfg, env_factory)
+
+
+def _run(cfg, env_factory, *, distributed=None):
     # Keep --print-config independent of skrl and Genesis installation/import.
     from env.chairman_env_sk import ChairmanEnvSK
     from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
 
-    seed_all(cfg['environment']['seed'])
+    seed = cfg['environment']['seed']
+    if distributed is not None:
+        seed += distributed.rank
+    seed_all(seed)
     mode = cfg['mode']
     debug = cfg.get('debug', False)
     policy_config = deepcopy(cfg['policy'])
@@ -94,6 +113,12 @@ def run(cfg, *, env_factory=None):
         policy_config = metadata['policy_config']
         rollout_steps = metadata['rollout_steps']
     scenario = make_run_scenario(cfg)
+    if distributed is not None:
+        snapshot_directory = scenario.snapshot_directory
+        if scenario.enable_disk_load or scenario.enable_disk_save:
+            snapshot_directory = Path(snapshot_directory) / f'rank_{distributed.rank}'
+        scenario = replace(scenario, num_envs=scenario.num_envs // distributed.world_size,
+                           seed=seed, snapshot_directory=snapshot_directory)
     control = policy_config.get('control', {})
     if control.get('pd_profile') == 'unitree_rl_lab':
         scenario = replace(scenario, robot=with_unitree_upper_body_pd(scenario.robot))
@@ -106,42 +131,64 @@ def run(cfg, *, env_factory=None):
     if mode == 'eval_video':
         options['auto_reset'] = not cfg['video']['stop_on_done']
     with (env_factory or ChairmanEnvSK)(scenario, **options) as env, ExitStack() as stack:
+        if distributed is not None and env.device != distributed.device:
+            raise RuntimeError(f'Genesis uses {env.device}, expected {distributed.device} for rank {distributed.rank}')
         policy = SkrlIPPO(env, policy_config, rollout_steps=rollout_steps, training=mode == 'train')
         if mode == 'train':
+            primary = distributed is None or distributed.is_primary
             label = f"{cfg['training']['model_name']}{'_debug' if debug else ''}"
-            output = project_path(cfg['output_directory']) / f'{label}_{stamp()}'
-            output.mkdir(parents=True, exist_ok=False)
-            (output / 'config.yaml').write_text(yaml.safe_dump({**cfg, 'policy': policy_config}, sort_keys=False))
-            (output / 'policy_config.yaml').write_text(yaml.safe_dump(policy_config, sort_keys=False))
+            output = project_path(cfg['output_directory']) / f'{label}_{stamp()}' if primary else None
+            if primary:
+                output.mkdir(parents=True, exist_ok=False)
+                (output / 'config.yaml').write_text(yaml.safe_dump({**cfg, 'policy': policy_config}, sort_keys=False))
+                (output / 'policy_config.yaml').write_text(yaml.safe_dump(policy_config, sort_keys=False))
             if checkpoint is not None:
-                policy.load(checkpoint, training=True)
+                policy.load(checkpoint, training=True, restore_rng=distributed is None)
+                if distributed is not None:
+                    distributed.restore_rng(metadata)
             # Resume continues weights/optimizers/counters from a fresh environment reset.
             env.reset()
             def save():
+                rng_states = distributed.gather_rng() if distributed is not None else None
+                if not primary:
+                    return None
                 path = output / f'checkpoint_{policy.env_steps:012d}.pt'
-                policy.save(path)
+                policy.save(path, distributed_rng_states=rng_states)
                 return path
             last_checkpoint = None if debug else save()
-            monitor = (stack.enter_context(TrainingTensorBoard(output / 'tensorboard', env.core))
+            monitor = (stack.enter_context(TrainingTensorBoard(
+                output / 'tensorboard' if primary else None, env.core, distributed=distributed))
                        if cfg['training'].get('tensorboard', True) else None)
-            print(f"{'Debug' if debug else 'Training'} output: {output}", flush=True)
-            console = TrainingConsole(cfg['training']['iterations'], policy.env_steps)
-            for iteration in range(1, console.iterations + 1):
+            iterations = cfg['training']['iterations']
+            if primary:
+                print(f"{'Debug' if debug else 'Training'} output: {output}", flush=True)
+                if distributed is not None:
+                    print(f'{distributed.world_size} GPUs | {env.num_envs:,} environments per GPU', flush=True)
+                console = TrainingConsole(iterations, policy.env_steps)
+            for iteration in range(1, iterations + 1):
                 diagnostics = {} if monitor else None
                 if monitor:
                     monitor.begin_iteration()
                 metrics = policy.train_iteration(on_step=monitor.observe_step if monitor else None,
                                                  diagnostics=diagnostics)
+                if distributed is not None:
+                    policy.env_steps += env.num_envs * rollout_steps * (distributed.world_size - 1)
+                    distributed.mean_policy_metrics(metrics)
                 telemetry = monitor.write(policy.updates, policy.env_steps, metrics, diagnostics) if monitor else None
-                row = dict(update=policy.updates, env_steps=policy.env_steps, policies=metrics)
-                with (output / 'metrics.jsonl').open('a') as handle:
-                    handle.write(json.dumps(row) + '\n')
+                if primary:
+                    row = dict(update=policy.updates, env_steps=policy.env_steps, policies=metrics)
+                    with (output / 'metrics.jsonl').open('a') as handle:
+                        handle.write(json.dumps(row) + '\n')
                 if not debug and policy.updates % cfg['training']['save_interval'] == 0:
                     last_checkpoint = save()
-                console.update(iteration, row, telemetry=telemetry, snapshots=env.core.curriculum.snapshot_counts,
-                               checkpoint=last_checkpoint)
+                if primary:
+                    snapshots = (monitor.snapshot_counts if distributed is not None and monitor
+                                 else env.core.curriculum.snapshot_counts)
+                    console.update(iteration, row, telemetry=telemetry, snapshots=snapshots, checkpoint=last_checkpoint)
             if not debug:
-                print(f'Checkpoint: {save()}', flush=True)
+                final_checkpoint = save()
+                if primary:
+                    print(f'Checkpoint: {final_checkpoint}', flush=True)
             return output
         if mode == 'eval':
             settings = cfg['evaluation']

@@ -1,0 +1,17 @@
+extends:
+  - chairman_skrl/train.yaml
+
+distributed:
+  num_gpus: 2  # one process per visible CUDA device on this machine
+
+environment:
+  num_envs: 15000  # total across all GPUs
+  headless: true
+
+training:
+  model_name: g1_skrl_ippo_multi_gpu
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  tensorboard: true
+  checkpoint: null
