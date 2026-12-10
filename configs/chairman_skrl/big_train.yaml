@@ -3,6 +3,7 @@ extends:
 
 distributed:
   num_gpus: 2  # one process per visible CUDA device on this machine
+  nccl_p2p: false  # keep NCCL's default or the job's setting; false disables direct GPU transfers
 
 environment:
   num_envs: 15000  # total across all GPUs

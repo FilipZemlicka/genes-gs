@@ -18,14 +18,14 @@ policy:
       FaceChairAllStagesReward: 0.3
       TerminationCfg: -10.0
       WaistVelocityPenalty: -0.2
-      PolicyDeltaAction_waist: -0.3
+      PolicyDeltaAction_waist: -0.7
       PulledChairStillnessReward: -0.1
 
     walking:
       DirectionStageProgressReward: 1.0
-      ApproachAndStandReward: 2.0
-      PelvisFacingChairReward: 0.15
-      StayNearAnchorReward: 0.15
+      ApproachAndStandReward: 1.0
+      PelvisFacingChairReward: 0.5
+      StayNearAnchorReward: 0.5
       Stage3ReverseVelocityReward: 2.0
       PullChairReward: 1.25
       KeepChairStillPenaltyWalk: -1.0
@@ -35,8 +35,8 @@ policy:
     left_arm:
       ArmStageProgressReward: 1.0
       LeftStage0ArmPoseReward: 1.0
-      LeftHandDistanceReward: 1.2
-      LeftHandOrientationReward: 0.8
+      LeftHandDistanceReward: 1.0
+      LeftHandOrientationReward: 1.0
       PullChairReward: 0.25
       KeepChairStillPenaltyArms: -1.0
       LeftArmVelocityPenalty: -0.1
@@ -47,8 +47,8 @@ policy:
     right_arm:
       ArmStageProgressReward: 1.0
       RightStage0ArmPoseReward: 1.0
-      RightHandDistanceReward: 1.2
-      RightHandOrientationReward: 0.8
+      RightHandDistanceReward: 1.0
+      RightHandOrientationReward: 1.0
       PullChairReward: 0.25
       KeepChairStillPenaltyArms: -1.0
       RightArmVelocityPenalty: -0.1

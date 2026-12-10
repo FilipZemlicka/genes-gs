@@ -11,7 +11,7 @@ import os
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('config', nargs='?', default='chairman_skrl/train')
+    parser.add_argument('config', nargs='?', default='chairman_skrl/video')
     parser.add_argument('overrides', nargs='*', help='Strict YAML key=value overrides')
     parser.add_argument('--headless', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--print-config', action='store_true')
@@ -32,7 +32,12 @@ def main():
             raise SystemExit(launch(args.config, overrides, config['distributed']['num_gpus']))
         except ValueError as exc:
             parser.error(str(exc))
-    run(config)
+    if 'distributed' in config:
+        from torch.distributed.elastic.multiprocessing.errors import record
+
+        record(run)(config)
+    else:
+        run(config)
 
 
 if __name__ == '__main__':

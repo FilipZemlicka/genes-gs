@@ -176,6 +176,101 @@ def test_video_table_config_accepts_only_booleans(name, default):
         load_run_config(name, ['video.table=1'])
 
 
+def test_video_reward_diagnostics_follow_first_episode_through_transition_and_reset(monkeypatch, tmp_path):
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from PIL import Image
+    from utils import experiment
+
+    assert load_run_config('chairman_skrl/video', ['video.diagnostic_graphs=false'])['video']['diagnostic_graphs'] is False
+    assert load_run_config('chairman_skrl/video', ['video.diagnostic_graphs=true'])['video']['diagnostic_graphs']
+    with pytest.raises(ValueError, match=r'video\.diagnostic_graphs'):
+        load_run_config('chairman_skrl/video', ['video.diagnostic_graphs=1'])
+
+    class Writer:
+        def __init__(self, *_, **__):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def add(self, _):
+            pass
+
+    monkeypatch.setattr(experiment, "FFmpegVideoWriter", Writer)
+    monkeypatch.setattr(experiment, "update_evaluation_camera", lambda *_: None)
+    rendered = {}
+    summary_times = {}
+    save_figure = FigureCanvasAgg.print_figure
+
+    def inspect_figure(canvas, path, **kwargs):
+        rendered[path.name] = (canvas.figure.texts[0].get_text(), {
+            axis.get_title(loc="left"): axis.lines[0].get_ydata().tolist()
+            for axis in canvas.figure.axes if axis.lines
+        })
+        if path.name == "policy_totals.png":
+            summary_times.update({axis.get_title(loc="left"): axis.lines[0].get_xdata().tolist()
+                                  for axis in canvas.figure.axes if axis.lines})
+        return save_figure(canvas, path, **kwargs)
+
+    monkeypatch.setattr(FigureCanvasAgg, "print_figure", inspect_figure)
+    manager = SimpleNamespace(
+        terms={"Progress": SimpleNamespace(stages=None), "Reach": SimpleNamespace(stages=(1,))},
+        weights={"walking": {"Progress": 2.}, "left_arm": {"Progress": -.25, "Reach": 1.}},
+    )
+    env = SimpleNamespace(
+        control_dt=.02, scenario=SimpleNamespace(num_stages=3), reward_manager=manager,
+        state=SimpleNamespace(stage=torch.zeros(1, dtype=torch.long)),
+        sim=SimpleNamespace(get_camera_state=lambda *_, **__: SimpleNamespace(rgb=torch.zeros(2, 2, 3, dtype=torch.uint8))),
+        reset=lambda **_: (None, {}),
+    )
+    steps = 0
+
+    def step(_):
+        nonlocal steps
+        steps += 1
+        before = env.state.stage.clone()
+        terminal = steps == 3
+        changed = steps in (2, 5)
+        if changed:
+            env.state.stage[0] = 1 if steps == 2 else 2
+        elif terminal:
+            env.state.stage[0] = 0
+        progress = torch.tensor([float(steps)])
+        reach = 2 * progress * (before == 1)
+        manager.last_components = {"Progress": progress, "Reach": reach}
+        env.last_step_info = {
+            "stage_before": before, "stage_after": env.state.stage.clone(), "stage_changed": torch.tensor([changed]),
+            "done": torch.tensor([terminal]), "task_success": torch.tensor([False]), "timed_out": torch.tensor([False]),
+            "failure_masks": {"chair_displacement": torch.tensor([terminal])},
+        }
+        return None, {"walking": 2 * progress, "left_arm": -.25 * progress + reach}
+
+    env.step = step
+    policy = SimpleNamespace(act=lambda *_, **__: (None, {}))
+    directory = tmp_path / "diagnostic" / "recording"
+    experiment.record_video(env, policy, dict(fps=50, seconds=.12, stop_on_done=False),
+                            tmp_path / "videos" / "recording.mp4", diagnostic_directory=directory)
+    assert steps == 6
+    assert set(rendered) == {"stage_0.png", "stage_1.png", "policy_totals.png"}
+    assert rendered["stage_0.png"][1] == {
+        "Progress   (weight 2)": [1, 2], "Progress   (weight -0.25)": [1, 2],
+    }
+    assert rendered["stage_1.png"][1] == {
+        "Progress   (weight 2)": [3], "Progress   (weight -0.25)": [3], "Reach   (weight 1)": [6],
+    }
+    assert rendered["policy_totals.png"][1] == {"walking": [2, 4, 6], "left_arm": [-.25, -.5, 5.25]}
+    for times in summary_times.values():
+        assert times == pytest.approx([.02, .04, .06])
+    for path in directory.glob("*.png"):
+        assert "chair displacement (stage 1, 0.06 s)" in rendered[path.name][0]
+        with Image.open(path) as image:
+            assert image.format == "PNG"
+            image.verify()
+
+
 def test_config_modes_and_forced_video_single_world():
     assert load_run_config('chairman/train_ppo')['mode']=='train'
     assert load_run_config('chairman/eval_ppo')['mode']=='eval'

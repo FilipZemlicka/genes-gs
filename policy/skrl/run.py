@@ -75,6 +75,9 @@ def _run(cfg, env_factory, *, distributed=None):
     from env.chairman_env_sk import ChairmanEnvSK
     from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
 
+    if distributed is not None:
+        distributed.check_collectives()
+
     seed = cfg['environment']['seed']
     if distributed is not None:
         seed += distributed.rank
@@ -133,6 +136,9 @@ def _run(cfg, env_factory, *, distributed=None):
     with (env_factory or ChairmanEnvSK)(scenario, **options) as env, ExitStack() as stack:
         if distributed is not None and env.device != distributed.device:
             raise RuntimeError(f'Genesis uses {env.device}, expected {distributed.device} for rank {distributed.rank}')
+        if distributed is not None:
+            print(f"Rank {distributed.rank}: Genesis scene ready on {env.device} "
+                  f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')})", flush=True)
         policy = SkrlIPPO(env, policy_config, rollout_steps=rollout_steps, training=mode == 'train')
         if mode == 'train':
             primary = distributed is None or distributed.is_primary
@@ -214,8 +220,12 @@ def _run(cfg, env_factory, *, distributed=None):
         if not debug:
             policy.load(checkpoint)
         settings = cfg['video']
-        output = (project_path(settings['output']) if settings['output'] else directory / 'videos' /
-                  f"{'debug' if debug else checkpoint.stem}_{settings['view']}_{stamp()}.mp4")
-        record_video(env.core, policy, settings, output)
+        name = f"{'debug' if debug else checkpoint.stem}_{settings['view']}_{stamp()}"
+        output = project_path(settings['output']) if settings['output'] else directory / 'videos' / f'{name}.mp4'
+        diagnostic_directory = None
+        if settings.get('diagnostic_graphs', False):
+            checkpoint_directory = directory if debug else checkpoint.parent
+            diagnostic_directory = checkpoint_directory / 'diagnostic' / name
+        record_video(env.core, policy, settings, output, diagnostic_directory=diagnostic_directory)
         print(f'Video: {output}', flush=True)
         return output

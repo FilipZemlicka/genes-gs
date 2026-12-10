@@ -113,6 +113,8 @@ def test_big_train_is_opt_in_and_launches_the_configured_worker_count(monkeypatc
     assert big['distributed']['num_gpus'] == 3
     with pytest.raises(ValueError, match='must be divisible'):
         load_config('chairman_skrl/big_train', ['environment.num_envs=15001'])
+    with pytest.raises(ValueError, match='nccl_p2p must be boolean or null'):
+        load_config('chairman_skrl/big_train', ['distributed.nccl_p2p=1'])
 
     commands = []
     monkeypatch.setattr(torch.cuda, 'device_count', lambda: 3)
@@ -122,6 +124,34 @@ def test_big_train_is_opt_in_and_launches_the_configured_worker_count(monkeypatc
     assert commands[0][-3:] == ['chairman_skrl/big_train', *overrides]
     with pytest.raises(ValueError, match='only 3 CUDA GPUs'):
         distributed.launch('chairman_skrl/big_train', (), 4)
+
+
+@pytest.mark.parametrize('visible, expected', [(None, '1'), ('3,7', '7'), ('GPU-first,GPU-second', 'GPU-second')])
+@pytest.mark.parametrize('nccl_p2p, p2p_disable', [('null', '1'), ('false', '1'), ('true', '0')])
+def test_big_train_second_worker_uses_one_visible_gpu(monkeypatch, visible, expected, nccl_p2p, p2p_disable):
+    import os
+    from policy.skrl.distributed import DistributedRun
+
+    for key, value in (('RANK', '1'), ('LOCAL_RANK', '1'), ('WORLD_SIZE', '2'), ('LOCAL_WORLD_SIZE', '2')):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv('CUDA_VISIBLE_DEVICES', visible or '')
+    if visible is None:
+        monkeypatch.delenv('CUDA_VISIBLE_DEVICES')
+    monkeypatch.setenv('QD_VISIBLE_DEVICE', '1')
+    monkeypatch.setenv('NCCL_P2P_DISABLE', '0' if nccl_p2p == 'false' else '1')
+    monkeypatch.setattr(torch.cuda, 'is_initialized', lambda: False)
+
+    def set_device(index):
+        assert index == 0
+        assert os.environ['CUDA_VISIBLE_DEVICES'] == expected
+        assert os.environ['QD_VISIBLE_DEVICE'] == os.environ['LOCAL_RANK'] == '0'
+        assert os.environ['NCCL_P2P_DISABLE'] == p2p_disable
+
+    monkeypatch.setattr(torch.cuda, 'set_device', set_device)
+    cfg = load_config('chairman_skrl/big_train', [f'distributed.nccl_p2p={nccl_p2p}'])
+    worker = DistributedRun.from_config(cfg)
+    assert (worker.rank, worker.world_size, worker.device) == (1, 2, torch.device('cuda:0'))
+    assert os.environ['RANK'] == '1'
 
 
 def test_adapter_six_agent_shapes_latent_actions_and_single_physics_step():
@@ -292,9 +322,11 @@ def test_video_path_loads_checkpoint_and_records_new_policy_outputs(tmp_path, mo
     policy.save(checkpoint)
     cfg = tiny_config('video')
     cfg['evaluation']['model_directory'] = str(tmp_path)
-    cfg['video'].update(checkpoint=checkpoint.name, output=str(tmp_path / 'video.mp4'))
+    cfg['video'].update(checkpoint=checkpoint.name, output=str(tmp_path / 'video.mp4'), diagnostic_graphs=True)
     from policy.skrl import run as module
-    def record(core, loaded, settings, output):
+    def record(core, loaded, settings, output, *, diagnostic_directory):
+        assert diagnostic_directory.parent == checkpoint.parent / 'diagnostic'
+        assert diagnostic_directory.name.startswith(checkpoint.stem)
         obs, _ = core.reset()
         actions, _ = loaded.act(obs)
         assert actions.shape == (1, 34)
@@ -367,8 +399,11 @@ def test_debug_runner_requires_no_checkpoint(config, tmp_path, monkeypatch):
         cfg['training']['checkpoint'] = '/nonexistent/checkpoint.pt'
     if config == 'eval':
         cfg['evaluation'].update(episodes=2, total_step_cap=2)
+    if config == 'video':
+        cfg['video']['diagnostic_graphs'] = False
     from policy.skrl import run as module
-    def record(core, policy, settings, output):
+    def record(core, policy, settings, output, *, diagnostic_directory):
+        assert diagnostic_directory is None
         obs, _ = core.reset()
         actions, _ = policy.act(obs)
         core.step(actions)

@@ -50,12 +50,26 @@ nastavení lze přepsat na příkazové řádce.
 
 Spusť jeden launcher na stroji s alespoň požadovaným počtem viditelných CUDA GPU.
 Launcher spustí `torchrun` a SKRL synchronizuje gradienty všech šesti policies.
+Každý worker vidí svoji přidělenou kartu jako `cuda:0`. Procesy v logu rozlišuje
+globální `rank`.
 Do jednoho adresáře se ukládají checkpointy a TensorBoard s globálními počítadly
 kroků a FPS. Curriculum má samostatnou banku pro každý proces. Při zapnutých
 diskových snapshotech používá každý proces podadresář `rank_*`.
 Obnova RNG jednotlivých procesů používá distribuovaný checkpoint se stejným
 počtem GPU. Při jiném počtu GPU se použijí seedy odvozené od `environment.seed`.
 Velikost lokálního rolloutu musí být dělitelná počtem minibatchů každé policy.
+
+Před sestavením scény proběhne kontrola NCCL broadcastu a all-reduce. Pokud má
+uzel potíže s přímým přenosem mezi GPU, spusť krátký test s vypnutým P2P.
+
+```bash
+NCCL_DEBUG=INFO python main_skrl.py chairman_skrl/big_train \
+    distributed.nccl_p2p=false environment.num_envs=32 training.iterations=1
+```
+
+`distributed.nccl_p2p: null` ponechá výchozí chování NCCL nebo nastavení
+`NCCL_P2P_DISABLE` ze Slurm jobu. Explicitní `false` nebo `true` tuto proměnnou
+pro workery přepíše.
 
 ## Debug: počáteční póza a chůze bez politiky
 
@@ -159,6 +173,13 @@ Volba `video.table=true` otevře během evaluace samostatné okno se všemi
 31 horními klouby. Zelená výplň zobrazuje aktuální úhel v rozsahu kloubu
 a červená čárka cíl předaný simulátoru. Okno vyžaduje Tkinter a grafickou
 relaci. Můžeš ho zavřít během běhu a záznam MP4 bude pokračovat.
+
+`video.diagnostic_graphs=true` uloží do `MUJ_BEH/diagnostic/<název záznamu>/`
+jedno PNG za každou stage dosaženou v první epizodě. Grafy ukazují hodnoty
+aktivních reward funkcí před vážením a u každé policy uvádějí použitou váhu.
+V záhlaví je důvod konce epizody nebo dosažení časového limitu videa.
+Soubor `policy_totals.png` ukazuje vážený součet rewardů v každém kroku pro
+každou policy na jedné časové ose napříč všemi dosaženými stage.
 
 ## Propojení
 

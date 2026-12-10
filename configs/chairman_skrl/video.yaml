@@ -4,15 +4,17 @@ mode: eval_video
 environment:
   num_envs: 1
   headless: false
-
+evaluation:
+  model_directory: outputs/chairman_skrl/g1_skrl_ippo_20261209_133154_324133_utc
 video:
-  checkpoint: checkpoint_000192000000.pt
+  checkpoint: checkpoint_000480000000.pt
   output: null
   view: third_person
   seconds: 20.0
   stop_on_done: true
   fps: 50  # one frame per control step at the default 50 Hz
   table: true  # show a live window with upper-body joint positions and targets
+  diagnostic_graphs: true  # save reward plots by stage and policy totals for the first episode
   camera: evaluation
   width: 1280  # optional override for the selected camera
   height: 720  # optional override for the selected camera

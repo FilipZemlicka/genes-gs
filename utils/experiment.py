@@ -19,6 +19,7 @@ from utils.tensorboard import TrainingTensorBoard
 from utils.training_console import TrainingConsole
 from utils.video import FFmpegVideoWriter, select_video_camera, update_evaluation_camera
 from utils.video_table import JointPositionWindow
+from utils.video_diagnostics import VideoRewardDiagnostics
 
 
 def project_path(value):
@@ -59,6 +60,8 @@ def load_run_config(name, overrides=()):
             raise ValueError("video.view must be robot or third_person")
         if type(video.get("table", False)) is not bool:
             raise ValueError("video.table must be boolean")
+        if type(video.get("diagnostic_graphs", False)) is not bool:
+            raise ValueError("video.diagnostic_graphs must be boolean")
         if any(value is not None and (type(value) is not int or value < 2 or value % 2)
                for value in (video.get("width"), video.get("height"))):
             raise ValueError("Video width/height overrides must be positive even integers")
@@ -252,8 +255,9 @@ def run_legacy_experiment(cfg, *, env_factory=None):
 
 
 @torch.no_grad()
-def record_video(env, policy, settings, output):
+def record_video(env, policy, settings, output, *, diagnostic_directory=None):
     obs, _ = env.reset(stage0_only=True)
+    diagnostics = VideoRewardDiagnostics(env.reward_manager) if diagnostic_directory is not None else None
     steps = max(1,ceil(settings["seconds"]/env.control_dt))
     # Schedule frames by simulation time. At 20 Hz, e.g. 25 FPS cannot be
     # represented by an integer number of control steps between frames.
@@ -284,10 +288,12 @@ def record_video(env, policy, settings, output):
         for step in range(steps):
             stage_steps[int(env.state.stage[0])] += 1
             actions, _ = policy.act(obs,deterministic=True)
-            obs, _ = env.step(actions)
+            obs, rewards = env.step(actions)
             update_table()
             done = bool(env.last_step_info["done"][0])
             elapsed = (step+1)*env.control_dt
+            if diagnostics is not None:
+                diagnostics.observe_step(env, rewards, elapsed, done)
             end_frame = min(total_frames, int((elapsed+1e-9)*settings["fps"])+1)
             if end_frame > frame_index:
                 rgb = frame()
@@ -302,6 +308,8 @@ def record_video(env, policy, settings, output):
                       f"{settings['seconds']:g} s: episode ended and video.stop_on_done=true. "
                       "Set video.stop_on_done=false to continue recording across episode resets.",flush=True)
                 break
+    if diagnostics is not None:
+        print(f"Reward diagnostics: {diagnostics.write(diagnostic_directory, elapsed)}", flush=True)
     print(f"Video timing: {elapsed:.2f} s simulated at {1/env.control_dt:g} Hz, "
           f"{frame_index/settings['fps']:.2f} s encoded "
           f"({frame_index} frames at {settings['fps']} FPS).", flush=True)

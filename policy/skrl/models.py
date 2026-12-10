@@ -20,7 +20,19 @@ def mlp(inputs, hidden, outputs, activation, output_gain):
     return nn.Sequential(*layers, output)
 
 
-class GaussianActor(GaussianMixin, Model):
+class _ChairmanModel(Model):
+    @torch.no_grad()
+    def broadcast_parameters(self, *, rank=0):
+        """Synchronize each network with one tensor collective on its own device."""
+        parameters = tuple(self.parameters())
+        sizes = [parameter.numel() for parameter in parameters]
+        weights = torch.cat([parameter.flatten() for parameter in parameters])
+        torch.distributed.broadcast(weights, src=rank)
+        for parameter, values in zip(parameters, weights.split(sizes)):
+            parameter.copy_(values.view_as(parameter))
+
+
+class GaussianActor(GaussianMixin, _ChairmanModel):
     def __init__(self, observation_space, state_space, action_space, device, settings):
         Model.__init__(self, observation_space=observation_space, state_space=state_space,
                        action_space=action_space, device=device)
@@ -36,7 +48,7 @@ class GaussianActor(GaussianMixin, Model):
         return self.net(inputs['observations']), {'log_std': self.log_std}
 
 
-class ValueCritic(DeterministicMixin, Model):
+class ValueCritic(DeterministicMixin, _ChairmanModel):
     def __init__(self, observation_space, state_space, action_space, device, settings):
         Model.__init__(self, observation_space=observation_space, state_space=state_space,
                        action_space=action_space, device=device)

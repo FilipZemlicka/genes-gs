@@ -1,4 +1,5 @@
 """Launch one SKRL worker per GPU and share rollout summaries on rank zero."""
+from datetime import timedelta
 import os
 from pathlib import Path
 import subprocess
@@ -10,11 +11,14 @@ import torch.distributed as dist
 
 def validate_config(cfg):
     settings = cfg['distributed']
-    if not isinstance(settings, dict) or set(settings) != {'num_gpus'}:
-        raise ValueError('distributed must contain num_gpus')
+    if not isinstance(settings, dict) or 'num_gpus' not in settings or set(settings) - {'num_gpus', 'nccl_p2p'}:
+        raise ValueError('distributed requires num_gpus and accepts nccl_p2p')
     count = settings['num_gpus']
     if type(count) is not int or count < 2:
         raise ValueError('distributed.num_gpus must be an integer >= 2')
+    nccl_p2p = settings.get('nccl_p2p')
+    if nccl_p2p is not None and type(nccl_p2p) is not bool:
+        raise ValueError('distributed.nccl_p2p must be boolean or null')
     environment = cfg['environment']
     if cfg['mode'] != 'train' or cfg.get('debug') or environment['backend'] != 'cuda' or not environment['headless']:
         raise ValueError('Multi-GPU requires non-debug, headless CUDA training')
@@ -48,14 +52,56 @@ class DistributedRun:
                 or int(os.environ.get('LOCAL_RANK', '-1')) != rank
                 or not 0 <= rank < count):
             raise ValueError('Launch a single-node job with main_skrl.py chairman_skrl/big_train')
-        # SKRL initializes NCCL on import. Match Quadrants to the same visible CUDA index.
-        os.environ['QD_VISIBLE_DEVICE'] = str(rank)
-        torch.cuda.set_device(rank)
-        return cls(rank, count, f'cuda:{rank}')
+        if torch.cuda.is_initialized():
+            raise RuntimeError('Multi-GPU workers must select their GPU before CUDA initializes')
+        visible = os.environ.get('CUDA_VISIBLE_DEVICES')
+        if visible is None:
+            device = str(rank)
+        else:
+            devices = [device.strip() for device in visible.split(',')]
+            if len(devices) < count or any(not device for device in devices[:count]):
+                raise ValueError(f'CUDA_VISIBLE_DEVICES must list at least {count} GPUs')
+            device = devices[rank]
+        # Genesis/Quadrants zero-copy tensors can use CUDA ordinal zero. Give each
+        # worker one visible card so that ordinal agrees with PyTorch on every rank.
+        os.environ['CUDA_VISIBLE_DEVICES'] = device
+        os.environ['QD_VISIBLE_DEVICE'] = '0'
+        # SKRL selects its CUDA ordinal from LOCAL_RANK on import. Keep RANK and
+        # WORLD_SIZE so NCCL still sees each worker's original global rank.
+        os.environ['LOCAL_RANK'] = '0'
+        nccl_p2p = cfg['distributed'].get('nccl_p2p')
+        if nccl_p2p is not None:
+            os.environ['NCCL_P2P_DISABLE'] = '0' if nccl_p2p else '1'
+        torch.cuda.set_device(0)
+        return cls(rank, count, 'cuda:0')
 
     @property
     def is_primary(self):
         return self.rank == 0
+
+    def check_collectives(self):
+        timeout = timedelta(seconds=60)
+        p2p_disable = os.environ.get('NCCL_P2P_DISABLE', 'unset')
+        if self.is_primary:
+            print(f'Checking GPU communication (NCCL_P2P_DISABLE={p2p_disable})', flush=True)
+        # Use a buffer comparable in size to a model broadcast. These are the
+        # two collectives used to synchronize initial weights and gradients.
+        values = torch.full((65536,), self.rank, dtype=torch.float32, device=self.device)
+        try:
+            dist.broadcast(values, src=0, async_op=True).wait(timeout)
+            if not (values == 0).all().item():
+                raise RuntimeError('broadcast returned unexpected values')
+            values.fill_(1)
+            dist.all_reduce(values, async_op=True).wait(timeout)
+            if not (values == self.world_size).all().item():
+                raise RuntimeError('all_reduce returned unexpected values')
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f'Rank {self.rank}: GPU communication check failed before Genesis startup '
+                f'(NCCL_P2P_DISABLE={p2p_disable}): {exc}'
+            ) from exc
+        if self.is_primary:
+            print('GPU communication check passed', flush=True)
 
     def gather(self, payload):
         received = [None] * self.world_size if self.is_primary else None
