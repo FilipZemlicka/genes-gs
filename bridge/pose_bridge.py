@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import select
 import subprocess
+import sys
 import tempfile
 import numpy as np
 import torch
@@ -24,6 +25,31 @@ def camera_matrix(position, lookat, up):
 
 
 class PoseBridge:
+    @classmethod
+    def from_scenario(cls, scenario, settings):
+        rendering = {key: settings[key] for key in ("python", "gs_root", "cuda_home",
+                                                     "compile_jobs", "timeout_seconds")}
+        for key in ("python", "gs_root"):
+            # Keep the virtualenv's Python symlink so Python sees its pyvenv.cfg.
+            rendering[key] = str((Path(scenario.project_root) / Path(rendering[key]).expanduser()).absolute())
+        cuda_home = rendering["cuda_home"] or os.environ.get("CUDA_HOME")
+        if cuda_home:
+            rendering["cuda_home"] = str(scenario.resolve_path(Path(cuda_home).expanduser()))
+        else:
+            candidates = (Path(sys.prefix) / "targets/x86_64-linux", Path(sys.prefix))
+            rendering["cuda_home"] = next((str(path) for path in candidates if (path / "bin/nvcc").is_file()), None)
+
+        assets = {}
+        for asset in scenario.assets:
+            spec = settings["assets"].get(asset.name)
+            if spec is None:
+                raise ValueError(f"GS camera needs a Gaussian file and pose_link for asset {asset.name!r}")
+            assets[asset.name] = {**spec, "scale": spec.get("scale", asset.scale)}
+        if scenario.robot.gaussian_dir is None:
+            raise ValueError("GS camera needs a robot Gaussian directory")
+        return cls(None, {"rendering": rendering, "assets": assets, "room": settings["room"],
+                          "robot": {"gaussian_dir": str(scenario.resolve_path(scenario.robot.gaussian_dir))}})
+
     def __init__(self, backend, cfg):
         self.backend, self.cfg = backend, cfg
         self.process = None
@@ -77,14 +103,43 @@ class PoseBridge:
             names.append("asset:"+name)
             pos.append(p[:, None])
             quat.append(q[:, None])
+        settings = self.cfg["rendering"]
+        expected = (self.backend.num_envs, settings["height"], settings["width"], 3)
+        return self._render(names, pos, quat, expected)
+
+    def render_camera(self, state, camera):
+        """Render a CameraConfig from one SceneState, returning CPU uint8 [H, W, 3]."""
+        if not 0 <= camera.env_index < state.num_envs:
+            raise ValueError(f"Camera {camera.name!r} has an invalid env_index")
+        env = slice(camera.env_index, camera.env_index + 1)
+        robot = state.robot.links
+        names = list(robot.names)
+        positions, quaternions = [robot.position[env]], [robot.quaternion[env]]
+        for name, spec in self.cfg["assets"].items():
+            links = state.assets[name].links
+            index = links.names.index(spec["pose_link"])
+            names.append("asset:" + name)
+            positions.append(links.position[env, index:index + 1])
+            quaternions.append(links.quaternion[env, index:index + 1])
+        pos, look_at, up = camera.scene_pose(robot)
+        expected = (1, camera.height, camera.width, 3)
+        rgb = self._render(
+            names, positions, quaternions, expected,
+            camera_position=torch.as_tensor(pos).detach().cpu().numpy(),
+            camera_look_at=torch.as_tensor(look_at).detach().cpu().numpy(),
+            camera_up=torch.as_tensor(up).detach().cpu().numpy(), camera_fov=camera.fov,
+            camera_width=camera.width, camera_height=camera.height,
+        )
+        return (rgb[0] * 255).round().to(torch.uint8)
+
+    def _render(self, names, positions, quaternions, expected, **camera):
         np.savez(self.directory/"poses.npz", names=np.asarray(names),
-                 positions=torch.cat(pos, 1).detach().cpu().numpy(),
-                 quaternions=torch.cat(quat, 1).detach().cpu().numpy())
+                 positions=torch.cat(positions, 1).detach().cpu().numpy(),
+                 quaternions=torch.cat(quaternions, 1).detach().cpu().numpy(), **camera)
         self.process.stdin.write("RENDER\n")
         self.process.stdin.flush()
         self._expect("DONE")
         image = np.load(self.directory/"rgb.npy", allow_pickle=False)
-        expected = (self.backend.num_envs, self.cfg["rendering"]["height"], self.cfg["rendering"]["width"], 3)
         if image.shape != expected or not np.isfinite(image).all():
             raise RuntimeError(f"Invalid GS image batch: {image.shape}, expected {expected}")
         return torch.from_numpy(image.copy()).float().clamp(0, 1)

@@ -21,7 +21,7 @@ import shutil
 
 import torch
 
-from core import AssetConfig, CameraConfig, Pose, Scenario
+from core import AssetConfig, CameraConfig, MountedCameraConfig, Pose, Scenario
 from configs.g1 import G1_CONFIG, make_g1_config
 from env.chairman_env import ChairmanEnv
 from utils.config import read_yaml_config
@@ -54,7 +54,8 @@ def make_scenario(args) -> Scenario:
             for key in ("position", "look_at", "up"):
                 if key in options:
                     options[key] = tuple(options[key])
-            camera_configs.append(CameraConfig(name=name, **options))
+            camera_type = MountedCameraConfig if "link" in options else CameraConfig
+            camera_configs.append(camera_type(name=name, **options))
     return Scenario(
         robot=make_g1_config(
             urdf_file=getattr(args, "robot_urdf", G1_CONFIG.urdf_file),

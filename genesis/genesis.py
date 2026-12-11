@@ -20,6 +20,7 @@ from time import perf_counter, sleep
 import torch
 
 from core.assets import AssetConfig
+from core.camera import MountedCameraConfig
 from core.robot import RobotConfig
 from core.scenario import Scenario
 from core.state import AssetState, CameraState, ContactState, JointState, LinkState, RobotState, RoomState, SceneState
@@ -546,10 +547,12 @@ class Genesis:
                 geometry=geometry,
                 gaussian_file=s.resolve_path(s.room.gaussian_file) if s.room.gaussian_file else None,
             )
+        robot = self._entity_state(self.robot, s.robot, RobotState)
         self._state_cache = SceneState(
-            robot=self._entity_state(self.robot, s.robot, RobotState),
+            robot=robot,
             assets={cfg.name: self._entity_state(self.assets[cfg.name], cfg) for cfg in s.assets},
-            cameras={cfg.name: self.get_camera_state(cfg.name, render=render_cameras) for cfg in s.cameras},
+            cameras={cfg.name: self.get_camera_state(cfg.name, render=render_cameras, _robot=robot)
+                     for cfg in s.cameras},
             room=room_state,
             num_envs=s.num_envs,
             env_origins=self._copy(self.scene.envs_offset),
@@ -605,7 +608,7 @@ class Genesis:
                             tuple(link.idx for link in self.robot.links),tuple(link.idx for link in chair.links))
 
     @torch.no_grad()
-    def get_camera_state(self, name: str, *, render: bool = False) -> CameraState:
+    def get_camera_state(self, name: str, *, render: bool = False, _robot=None) -> CameraState:
         """Read camera pose; optionally include its current RGB frame.
 
         Rendering does not advance physics. Regular get_state() leaves rgb=None.
@@ -619,6 +622,12 @@ class Genesis:
             return cached
         camera = self.cameras[name]
         config = next(cfg for cfg in self.scenario.cameras if cfg.name == name)
+        if cached is None and isinstance(config, MountedCameraConfig):
+            if _robot is None:
+                _robot = self._state_cache.robot if self._state_cache is not None else self._entity_state(
+                    self.robot, self.scenario.robot, RobotState)
+            pos, lookat, up = config.scene_pose(_robot.links)
+            camera.set_pose(pos=pos, lookat=lookat, up=up)
         image = None
         if render:
             rgb, *_ = camera.render(rgb=True, depth=False, segmentation=False, normal=False)

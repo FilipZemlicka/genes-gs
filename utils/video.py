@@ -82,18 +82,12 @@ class FFmpegVideoWriter:
 
 def robot_camera_pose(state, settings):
     """Return position/look-at/up in local world coordinates from a robot link."""
-    import torch
-    robot = state.robot
-    index = robot.links.names.index(settings["link"])
-    position = robot.links.position[0,index]
-    quaternion = robot.links.quaternion[0,index]  # WXYZ
-    def rotate(vector):
-        v = torch.as_tensor(vector,dtype=position.dtype,device=position.device)
-        xyz = quaternion[1:]
-        t = 2*torch.linalg.cross(xyz,v)
-        return v+quaternion[0]*t+torch.linalg.cross(xyz,t)
-    return (position+rotate(settings["position_offset"]),
-            position+rotate(settings["look_at_offset"]),rotate((0.,0.,1.)))
+    from core.camera import MountedCameraConfig
+
+    camera = MountedCameraConfig(name="robot", link=settings["link"],
+                                 position=tuple(settings["position_offset"]),
+                                 look_at=tuple(settings["look_at_offset"]))
+    return camera.scene_pose(state.robot.links)
 
 
 def select_video_camera(cameras, name, **overrides):
@@ -105,7 +99,12 @@ def select_video_camera(cameras, name, **overrides):
 def update_evaluation_camera(env, settings):
     if settings["view"] != "robot":
         return
+    from core.camera import MountedCameraConfig
+
+    name = settings.get("camera", "evaluation")
+    if any(isinstance(camera, MountedCameraConfig) and camera.name == name for camera in env.scenario.cameras):
+        return
     position, look_at, up = robot_camera_pose(env.state,settings["robot"])
     # Genesis camera poses are local to the selected world (env 0 here).
-    env.sim.cameras[settings.get("camera", "evaluation")].set_pose(pos=position,lookat=look_at,up=up)
+    env.sim.cameras[name].set_pose(pos=position,lookat=look_at,up=up)
     env.sim.invalidate_state_cache()

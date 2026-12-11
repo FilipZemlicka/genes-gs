@@ -53,14 +53,21 @@ def main():
                 renderer.gau_ori_rot_all_cu.copy_(renderer.gaussians.rot)
                 linked = apply_pose_driven_gaussian_links(renderer, links)
                 pose_order = [names.index(name) for name in linked]
-            c = cfg["rendering"]
-            camera_pos = np.asarray([c["camera_position"]], dtype=np.float32)
-            camera_xmat = camera_matrix(c["camera_position"], c["camera_lookat"], c["camera_up"])[None]
+            if "camera_position" in data:
+                position, look_at, up = (data[key] for key in ("camera_position", "camera_look_at", "camera_up"))
+                height, width = int(data["camera_height"]), int(data["camera_width"])
+                fov = float(data["camera_fov"])
+            else:
+                c = cfg["rendering"]
+                position, look_at, up = c["camera_position"], c["camera_lookat"], c["camera_up"]
+                height, width, fov = c["height"], c["width"], c["fovy"]
+            camera_pos = np.asarray([position], dtype=np.float32)
+            camera_xmat = camera_matrix(position, look_at, up)[None]
             images = []
             # Correct per-env rendering first; no cross-environment state mixing.
             for positions, quaternions in zip(data["positions"], data["quaternions"]):
                 renderer.update_gaussian_properties(positions[pose_order], quaternions[pose_order][:, [1,2,3,0]], scalar_first=False)
-                rgb, _ = renderer.render_batch(camera_pos, camera_xmat, c["height"], c["width"], np.asarray([c["fovy"]], dtype=np.float32))
+                rgb, _ = renderer.render_batch(camera_pos, camera_xmat, height, width, np.asarray([fov], dtype=np.float32))
                 images.append(rgb[0].detach().cpu().numpy())
             np.save(directory/"rgb.npy", np.stack(images))
             data.close()

@@ -5,11 +5,12 @@ environment:
   reset_curriculum: false
   enable_disk_load: false
   enable_disk_save: false
+  num_envs: 48
 
 evaluation:
-  model_directory: outputs/chairman_skrl/g1_skrl_ippo_20261207_185605_306069_utc
+  model_directory: outputs/chairman_skrl/g1_skrl_ippo_multi_gpu_20261210_183358_753134_utc
   checkpoint_pattern: checkpoint_*.pt
-  episodes: 64
+  episodes: 48
   total_step_cap: 5000
   count_timeouts_as_failures: true
   reward_aggregation: sum

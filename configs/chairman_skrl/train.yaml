@@ -11,6 +11,14 @@ training:
   checkpoint: null
 
 policy:
+  reward_terms:
+    PullChairReward:
+      params:
+        stop_inside_goal: true
+    Stage3ReverseVelocityReward:
+      params:
+        stop_inside_goal: true
+
   # Kladné váhy přidávají odměnu, záporné penalizují. 0.0 vypne daný člen.
   reward_weights:
     waist:

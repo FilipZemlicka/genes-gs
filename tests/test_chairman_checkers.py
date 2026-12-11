@@ -154,14 +154,15 @@ def test_stage2_finger_targets_and_pose_constraints():
         task.check_stage2(state)
 
 
-def test_stage3_requires_full_pull_and_stationary_chair_but_allows_vertical_robot_motion():
-    state=valid_state(3)
+def test_stage3_requires_chair_in_goal_radius_and_stationary_but_allows_vertical_robot_motion():
+    state=valid_state(3,n=4)
     chair=state.assets['chair'].links
-    chair.position[1,0,0]=-.249 # 0.999 m pull, still below 1 m
-    chair.linear_velocity[2,0,2]=.201
+    chair.position[1,0,0]=.15  # 0.40 m from the target
+    chair.position[2,0,0]=.151
+    chair.linear_velocity[3,0,2]=.201
     state.robot.links.linear_velocity[:,state.robot.links.names.index('pelvis'),2]=3.
     _,_,results=run_steps(3,state,10)
-    assert results[-1][0].tolist()==[True,False,False]
+    assert results[-1][0].tolist()==[True,True,False,False]
     assert not results[-1][1].any()
 
 

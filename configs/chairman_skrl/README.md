@@ -137,6 +137,12 @@ vlastní seznam aktivních rewardů a váha `0.0` daný reward vypne. Pro jednor
 změnu lze použít třeba `policy.reward_weights.left_arm.PolicyDeltaAction_left_arm=-0.05`.
 Checkpoint si ukládá váhy pro evaluaci a pokračování tréninku.
 
+Ve stage 3 používají `PullChairReward` a `Stage3ReverseVelocityReward` společný
+profil brzdění zapnutý v `policy.reward_terms`. Brzdění začíná ve vzdálenosti
+55 cm od cíle židle, na hranici splnění 40 cm je cílová rychlost přibližně
+0,123 m/s a od 30 cm je nulová. Nejvyšší skóre tahu uvnitř této oblasti
+vyžaduje zastavení židle i robota.
+
 Výsledky vzniknou v `outputs/chairman_skrl/g1_skrl_ippo_<čas>/`: konfigurace,
 `metrics.jsonl` s per-policy reward/loss, číslované `.pt` checkpointy a
 [TensorBoard metriky](../README.md#tensorboard) v podsložce `tensorboard/`.
@@ -180,6 +186,25 @@ aktivních reward funkcí před vážením a u každé policy uvádějí použit
 V záhlaví je důvod konce epizody nebo dosažení časového limitu videa.
 Soubor `policy_totals.png` ukazuje vážený součet rewardů v každém kroku pro
 každou policy na jedné časové ose napříč všemi dosaženými stage.
+
+`video.render_GS=true` otevře živé okno GS-Playground během záznamu. Výchozí
+kamera `video.gs.camera=evaluation` je pevný pohled z třetí osoby. Pro pohled
+z hlavy použij `video.gs.camera=student`. Okno v titulku uvádí krok fyziky a
+simulační čas. Po zavření okna pokračuje záznam Genesis.
+V režimu `video.view=third_person` používají při společné kameře `evaluation`
+oba renderery stejný pohled zevnitř naskenované místnosti podle
+`video.gs.camera_overrides.evaluation`.
+
+```bash
+python main_skrl.py chairman_skrl/video video.render_GS=true
+```
+
+Náhled potřebuje grafickou relaci s Tkinterem a prostředí GS-Playground s CUDA.
+Cesty se nastavují přes `video.gs.gs_root`, `video.gs.python` a
+`video.gs.cuda_home`. První vykreslení může kompilovat rozšíření `gsplat`.
+Pro čtení snímků v kódu použij `PoseBridge.from_scenario(scenario, gs_settings)`
+a `bridge.render_camera(scene_state, camera_config)`, které vrací RGB `uint8`
+tvaru `[H, W, 3]`. Jeden snapshot je zdrojem póz robota, židle i kamery.
 
 ## Propojení
 

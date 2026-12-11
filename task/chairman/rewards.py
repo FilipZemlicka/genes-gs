@@ -11,7 +11,8 @@ import torch.nn.functional as F
 
 from utils.rewards import RewardContext, RewardTerm, StatefulRewardTerm
 from configs.g1 import JOINT_LIMITS, UPPER_JOINT_NAMES, LEG_JOINT_NAMES
-from .checker import STAGE2_FINGER_JOINT_TARGETS, INITIAL_CHAIR_POSITION, TARGET_CHAIR_POSITION, CHAIR_FINAL_DISTANCE, _chair_back, _forward
+from .checker import (CHAIR_FINAL_DISTANCE, INITIAL_CHAIR_POSITION, POS_THRESHOLD,
+                      STAGE2_FINGER_JOINT_TARGETS, TARGET_CHAIR_POSITION, VELOCITY_THRESHOLD, _chair_back, _forward)
 
 
 _ARM_TARGETS = {
@@ -265,21 +266,42 @@ class ApproachAndStandReward(RewardTerm):
         return torch.nan_to_num((1 - mix) * tracking + mix * signed, nan=-1.0, posinf=1.0, neginf=-1.0)
 
 
+def _stage3_goal(ctx):
+    """Share the checker distance and braking curve between both pulling rewards."""
+    if "stage3_goal" not in ctx.cache:
+        delta = ctx.tensor(TARGET_CHAIR_POSITION) - _p(ctx, 'base_link', chair=True)
+        distance = delta.norm(dim=-1)
+        direction = F.normalize(delta[:, :2], dim=-1, eps=1.e-6)
+        stop_radius = POS_THRESHOLD - 0.10
+        brake_radius = POS_THRESHOLD + 0.15
+        motion_fraction = _smooth((distance - stop_radius) / (brake_radius - stop_radius))
+        ctx.cache["stage3_goal"] = distance, direction, motion_fraction
+    return ctx.cache["stage3_goal"]
+
+
 class Stage3ReverseVelocityReward(RewardTerm):
-    def __init__(self, *, stages=(3,), target_speed=0.35, slowdown_distance=0.2, velocity_sigma=0.12):
+    def __init__(self, *, stages=(3,), target_speed=0.35, slowdown_distance=0.2, velocity_sigma=0.12,
+                 stop_inside_goal=False):
         super().__init__(stages=stages, weights={'walking': 2.0})
         _positive(slowdown_distance=slowdown_distance, velocity_sigma=velocity_sigma)
         if not math.isfinite(target_speed) or target_speed < 0:
             raise ValueError("target_speed must be finite and nonnegative")
+        if type(stop_inside_goal) is not bool:
+            raise ValueError("stop_inside_goal must be boolean")
         self.target_speed = target_speed
         self.slowdown_distance = slowdown_distance
         self.velocity_sigma = velocity_sigma
+        self.stop_inside_goal = stop_inside_goal
 
     def __call__(self, ctx: RewardContext):
-        delta = ctx.tensor(TARGET_CHAIR_POSITION[:2]) - _p(ctx, 'base_link', chair=True)[:, :2]
-        distance = delta.norm(dim=-1)
-        direction = delta / distance[:, None].clamp_min(1e-06)
-        reference = direction * (self.target_speed * (distance / self.slowdown_distance).clamp(0, 1))[:, None]
+        if self.stop_inside_goal:
+            _, direction, motion_fraction = _stage3_goal(ctx)
+        else:
+            delta = ctx.tensor(TARGET_CHAIR_POSITION[:2]) - _p(ctx, 'base_link', chair=True)[:, :2]
+            distance = delta.norm(dim=-1)
+            direction = delta / distance[:, None].clamp_min(1e-06)
+            motion_fraction = (distance / self.slowdown_distance).clamp(0, 1)
+        reference = direction * (self.target_speed * motion_fraction)[:, None]
         return torch.exp(-0.5 * ((_v(ctx, 'pelvis')[:, :2] - reference).norm(dim=-1) / self.velocity_sigma).square())
 
 
@@ -335,37 +357,54 @@ class Stage3HandDriftPenalty(RewardTerm):
 
 
 class PullChairReward(StatefulRewardTerm):
-    def __init__(self, *, stages=(3,), target_pull_speed=0.35, vel_sigma=0.12, brake_fraction=0.2, progress_step_scale=0.004, path_tolerance=0.3, lateral_speed_scale=0.15):
+    def __init__(self, *, stages=(3,), target_pull_speed=0.35, vel_sigma=0.12, brake_fraction=0.2,
+                 progress_step_scale=0.004, path_tolerance=0.3, lateral_speed_scale=0.15, stop_inside_goal=False):
         super().__init__(stages=stages, weights={'right_arm': 0.25, 'left_arm': 0.25, 'walking': 1.25})
         _positive(
             target_pull_speed=target_pull_speed, vel_sigma=vel_sigma,
             brake_fraction=brake_fraction, progress_step_scale=progress_step_scale,
             path_tolerance=path_tolerance, lateral_speed_scale=lateral_speed_scale,
         )
+        if type(stop_inside_goal) is not bool:
+            raise ValueError("stop_inside_goal must be boolean")
         self.target_pull_speed = target_pull_speed
         self.vel_sigma = vel_sigma
         self.brake_fraction = brake_fraction
         self.progress_step_scale = progress_step_scale
         self.path_tolerance = path_tolerance
         self.lateral_speed_scale = lateral_speed_scale
+        self.stop_inside_goal = stop_inside_goal
 
     def __call__(self, ctx: RewardContext):
         ctx = self.context(ctx)
         pos, vel = (_p(ctx, 'base_link', chair=True), _v(ctx, 'base_link', chair=True))
         target = ctx.tensor(TARGET_CHAIR_POSITION)
-        progress = ((INITIAL_CHAIR_POSITION[0] - pos[:, 0]) / 1.0).clamp(0, 1)
+        if self.stop_inside_goal:
+            distance, direction, motion_fraction = _stage3_goal(ctx)
+            progress = -distance
+            pull_speed = (vel[:, :2] * direction).sum(-1)
+            lateral_xy = vel[:, :2] - direction * pull_speed[:, None]
+            lateral_speed = torch.cat((lateral_xy, vel[:, 2:]), dim=-1).norm(dim=-1)
+        else:
+            progress = ((INITIAL_CHAIR_POSITION[0] - pos[:, 0]) / 1.0).clamp(0, 1)
+            motion_fraction = _smooth((1 - progress) / self.brake_fraction)
+            pull_speed = -vel[:, 0]
+            lateral_speed = vel[:, 1:].norm(dim=-1)
         signed = ((progress - ctx.previous('progress', progress)) / self.progress_step_scale).clamp(-1, 1)
-        desired = self.target_pull_speed * _smooth((1 - progress) / self.brake_fraction)
-        pull_speed = -vel[:, 0]
+        desired = self.target_pull_speed * motion_fraction
         tracking = torch.exp(-(pull_speed - desired).square() / (2 * self.vel_sigma ** 2))
         continuity = _smooth(pull_speed.clamp_min(0) / desired.clamp_min(0.05))
         path = (1 - (pos[:, 1:] - target[1:]).norm(dim=-1) / self.path_tolerance).clamp(0, 1)
-        lateral = (vel[:, 1:].norm(dim=-1) / self.lateral_speed_scale).clamp(0, 1)
+        lateral = (lateral_speed / self.lateral_speed_scale).clamp(0, 1)
         moving = (0.65 * signed + 0.2 * tracking + 0.15 * continuity) * (0.5 + 0.5 * path) - 0.2 * (1 - path) - 0.15 * lateral
-        chair_stop = (1 - vel.norm(dim=-1) / 0.2).clamp(0, 1)
-        robot_stop = (1 - _v(ctx, 'pelvis')[:, :2].norm(dim=-1) / 0.2).clamp(0, 1)
+        chair_stop = (1 - vel.norm(dim=-1) / VELOCITY_THRESHOLD).clamp(0, 1)
+        robot_stop = (1 - _v(ctx, 'pelvis')[:, :2].norm(dim=-1) / VELOCITY_THRESHOLD).clamp(0, 1)
+        stillness = 0.6 * chair_stop + 0.4 * robot_stop
+        if self.stop_inside_goal:
+            # Keep the best pulling reward below the reward for coming to rest.
+            return torch.lerp(2 * stillness - 1, 0.75 * moving, motion_fraction).clamp(-1, 1)
         quality = (1 - (pos - target).norm(dim=-1) / self.path_tolerance).clamp(0, 1)
-        stopping = 2 * quality * (0.6 * chair_stop + 0.4 * robot_stop) - 1
+        stopping = 2 * quality * stillness - 1
         return torch.where(progress >= 1, stopping, moving).clamp(-1, 1)
 
 

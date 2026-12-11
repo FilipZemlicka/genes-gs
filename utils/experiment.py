@@ -62,6 +62,8 @@ def load_run_config(name, overrides=()):
             raise ValueError("video.table must be boolean")
         if type(video.get("diagnostic_graphs", False)) is not bool:
             raise ValueError("video.diagnostic_graphs must be boolean")
+        if type(video.get("render_GS", False)) is not bool:
+            raise ValueError("video.render_GS must be boolean")
         if any(value is not None and (type(value) is not int or value < 2 or value % 2)
                for value in (video.get("width"), video.get("height"))):
             raise ValueError("Video width/height overrides must be positive even integers")
@@ -97,7 +99,14 @@ def make_run_scenario(cfg):
             cameras = read_yaml_config("chairman/base")["environment"]["cameras"]
         overrides = {**video.get("third_person", {}),
                      **{key: video[key] for key in ("width", "height", "fov") if video.get(key) is not None}}
-        args["cameras"] = select_video_camera(cameras, video.get("camera", "evaluation"), **overrides)
+        camera_name = video.get("camera", "evaluation")
+        gs_name = video["gs"]["camera"] if video.get("render_GS", False) else None
+        gs_overrides = video["gs"].get("camera_overrides", {}).get(gs_name, {}) if gs_name else {}
+        if gs_name == camera_name:
+            overrides = {**gs_overrides, **overrides}
+        args["cameras"] = select_video_camera(cameras, camera_name, **overrides)
+        if gs_name and gs_name != camera_name:
+            args["cameras"].update(select_video_camera(cameras, gs_name, **gs_overrides))
     scenario = make_scenario(SimpleNamespace(**args))
     if cfg["mode"] == "eval_video":
         camera = next(camera for camera in scenario.cameras if camera.name == video.get("camera", "evaluation"))
@@ -266,9 +275,13 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
     stage_steps = [0] * env.scenario.num_stages
     elapsed = 0.
     table = None
+    gs_preview = None
     def frame():
         update_evaluation_camera(env,settings)
         state = env.sim.get_camera_state(settings.get("camera", "evaluation"),render=True)
+        if gs_preview is not None and gs_preview.is_open:
+            scene = env.state
+            gs_preview.update(gs_bridge.render_camera(scene, gs_camera), scene)
         return state.rgb.numpy()
 
     def update_table():
@@ -276,6 +289,16 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
             table.update(env.state.robot.joints.position[0], env.last_joint_targets[0])
 
     with ExitStack() as stack:
+        if settings.get("render_GS", False):
+            from bridge.pose_bridge import PoseBridge
+            from utils.gs_preview import GSPreview
+
+            gs_settings = settings["gs"]
+            gs_camera = next(camera for camera in env.scenario.cameras if camera.name == gs_settings["camera"])
+            gs_preview = stack.enter_context(GSPreview(gs_camera.name))
+            if gs_preview.is_open:
+                gs_bridge = PoseBridge.from_scenario(env.scenario, gs_settings)
+                stack.callback(gs_bridge.close)
         if settings.get("table", False):
             table = stack.enter_context(JointPositionWindow(
                 env.action_names[:-3], env.state.robot.joints.names,

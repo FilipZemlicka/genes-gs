@@ -211,6 +211,52 @@ def test_stateful_instances_are_independent_and_support_partial_and_full_reset()
     torch.testing.assert_close(first(context()), baseline)
 
 
+def test_stage3_training_rewards_brake_before_success_and_peak_at_rest_inside():
+    from policy.skrl.run import load_config
+    from test_chairman_checkers import tick, valid_state
+
+    cfg = load_config('chairman_skrl/train')['policy']
+    big_cfg = load_config('chairman_skrl/big_train')['policy']
+    terms = {'PullChairReward', 'Stage3ReverseVelocityReward'}
+    for name in terms:
+        assert cfg['reward_terms'][name]['params']['stop_inside_goal'] is True
+        assert big_cfg['reward_terms'][name] == cfg['reward_terms'][name]
+    cfg['reward_weights'] = {
+        policy: {name: weight for name, weight in weights.items() if name in terms}
+        for policy, weights in cfg['reward_weights'].items()
+    }
+
+    # Compare approach, overspeed and the reference speed at the checker boundary,
+    # rest at the boundary, and movement versus rest 10 cm inside it.
+    x = torch.tensor([.30, .15, .15, .15, .05, .05, -.249, -.25])
+    speed = torch.tensor([.35, .35, .1232, 0., .20, 0., 0., 0.])
+    state = valid_state(3, n=x.numel())
+    chair = state.assets['chair'].links
+    chair.position[:, 0, 0] = x + .02 * speed
+    chair.linear_velocity[:, 0, 0] = -speed
+    robot = state.robot.links
+    robot.linear_velocity[:, robot.names.index('pelvis'), 0] = -speed
+    actions = torch.zeros(x.numel(), 34)
+    manager = RewardManager(cfg, 6, 'cpu', task_module=rewards)
+    manager.compute(RewardContext(state, actions, actions, {}))
+    state = tick(state)
+    chair.position[:, 0, 0] = x
+    totals = manager.compute(RewardContext(state, actions, actions, {}))
+    pull = manager.last_components['PullChairReward']
+    reverse = manager.last_components['Stage3ReverseVelocityReward']
+
+    assert pull[0].item() == pytest.approx(.75)
+    assert reverse[2].item() == pytest.approx(1.)
+    assert reverse[1] < reverse[2]
+    assert totals['walking'][1] < totals['walking'][2]
+    assert pull[4] < pull[5]
+    assert totals['walking'][3] > 1.5
+    assert (totals['walking'][:5] < totals['walking'][5]).all()
+    torch.testing.assert_close(pull[5:], torch.ones(3))
+    torch.testing.assert_close(totals['walking'][5:], torch.full((3,), 3.25))
+    torch.testing.assert_close(totals['left_arm'], .25 * pull)
+
+
 def test_manager_owns_distinct_alias_instances_and_resets_only_selected_rows():
     from test_chairman_checkers import valid_state
     state = valid_state(3, n=2)
