@@ -49,23 +49,24 @@ def test_replay_wrap_and_resume_keep_contiguous_sequences_per_world():
     torch.testing.assert_close(batch["embedding"][..., 0].float(), code)
 
 
-def _controller():
+def _controller(worlds=2, *, capture_rgb=False):
     robot = SimpleNamespace(
-        joints=SimpleNamespace(names=G1_JOINT_NAMES, position=torch.zeros(2, 43), velocity=torch.zeros(2, 43)),
-        links=SimpleNamespace(names=("imu_in_pelvis",), quaternion=torch.tensor([[[1., 0, 0, 0]]] * 2),
-                              angular_velocity=torch.zeros(2, 1, 3)),
+        joints=SimpleNamespace(names=G1_JOINT_NAMES, position=torch.zeros(worlds, 43),
+                               velocity=torch.zeros(worlds, 43)),
+        links=SimpleNamespace(names=("imu_in_pelvis",), quaternion=torch.tensor([[[1., 0, 0, 0]]] * worlds),
+                              angular_velocity=torch.zeros(worlds, 1, 3)),
     )
     env = SimpleNamespace(
         state=SimpleNamespace(robot=robot), scenario=SimpleNamespace(gravity=(0, 0, -9.81)),
-        device=torch.device("cpu"), num_envs=2, num_actions=34, control_dt=.02,
+        device=torch.device("cpu"), num_envs=worlds, num_actions=34, control_dt=.02,
         action_names=UPPER_JOINT_NAMES + ("vx", "vy", "yaw_rate"),
         action_space=SimpleNamespace(low=torch.full((34,), -1.), high=torch.ones(34)),
-        reset_generation=torch.zeros(2, dtype=torch.long),
+        reset_generation=torch.zeros(worlds, dtype=torch.long),
     )
     renders = []
 
     def render(_state, selection):
-        ids = torch.arange(2)[selection]
+        ids = torch.arange(worlds)[selection]
         renders.append(ids.tolist())
         return torch.zeros(len(ids), 1, 1, 3)
 
@@ -73,8 +74,28 @@ def _controller():
         env, StudentNet(MODEL), lambda images: images.new_zeros(len(images), EMBEDDING_SIZE),
         SimpleNamespace(render=render),
         {"imu_link": "imu_in_pelvis", "camera_interval_steps": 5, "gs": {"batch_size": 2}},
+        capture_rgb=capture_rgb,
     )
     return controller, renders
+
+
+def test_fpv_exports_encoder_input_and_reuses_it_until_next_camera_sample():
+    controller, renders = _controller(worlds=1, capture_rgb=True)
+    encoded = []
+
+    def encoder(image):
+        encoded.append(image)
+        return image.new_zeros(len(image), EMBEDDING_SIZE)
+
+    controller.encoder = encoder
+    _, first = controller.act(None)
+    _, held = controller.act(None)
+    assert first["student_rgb"] is held["student_rgb"]
+    assert first["student_rgb"].data_ptr() == encoded[0].data_ptr()
+    controller.env.reset_generation[0] += 1
+    _, next_frame = controller.act(None)
+    assert renders == [[0], [0]]
+    assert next_frame["student_rgb"].data_ptr() == encoded[1].data_ptr()
 
 
 def test_online_resets_hidden_and_refreshes_only_the_reset_world():

@@ -71,6 +71,56 @@ def test_video_duration_across_episode_termination(monkeypatch,capsys,stop_on_do
     assert ('Recording stopped' in capsys.readouterr().out)==stop_on_done
 
 
+@pytest.mark.parametrize("terminal_step", [3, None])
+def test_student_fpv_uses_observed_images_on_genesis_video_timeline(monkeypatch, tmp_path, terminal_step):
+    from utils import experiment
+
+    frames = {}
+
+    class Writer:
+        def __init__(self, path, *, width, height, fps):
+            self.path = path.name
+            assert (width, height, fps) == ((4, 2, 50) if self.path == "genesis.mp4" else (2, 4, 50))
+            frames[self.path] = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def add(self, frame):
+            frames[self.path].append(int(frame[0, 0, 0]))
+
+    monkeypatch.setattr(experiment, "FFmpegVideoWriter", Writer)
+    monkeypatch.setattr(experiment, "update_evaluation_camera", lambda *_: None)
+    state = SimpleNamespace(stage=torch.zeros(1, dtype=torch.long), step_count=0)
+    env = SimpleNamespace(
+        control_dt=.02, scenario=SimpleNamespace(num_stages=1), state=state,
+        reset=lambda **_: (None, {}),
+        sim=SimpleNamespace(get_camera_state=lambda *_, **__:
+                            SimpleNamespace(rgb=torch.full((2, 4, 3), state.step_count, dtype=torch.uint8))),
+    )
+    rgb = None
+
+    def act(*_, **__):
+        nonlocal rgb
+        if state.step_count % 2 == 0:
+            rgb = torch.full((4, 2, 3), 10 + state.step_count, dtype=torch.uint8)
+        return None, {"student_rgb": rgb}
+
+    def step(_):
+        state.step_count += 1
+        env.last_step_info = {"done": torch.tensor([state.step_count == terminal_step])}
+        return None, {}
+
+    env.step = step
+    experiment.record_video(env, SimpleNamespace(act=act), dict(seconds=.12, fps=50, stop_on_done=True),
+                            tmp_path / "genesis.mp4", student_video_output=tmp_path / "genesis_gs_fpv.mp4")
+    assert frames["genesis.mp4"] == ([0, 1, 2, 3] if terminal_step else [0, 1, 2, 3, 4, 5])
+    assert frames["genesis_gs_fpv.mp4"] == ([10, 10, 12, 12] if terminal_step else [10, 10, 12, 12, 14, 14])
+
+
 def test_video_table_shows_applied_targets_and_feedback_in_joint_order(monkeypatch, tmp_path):
     from configs.g1 import G1_CONFIG, UPPER_JOINT_NAMES
     from utils import experiment

@@ -12,6 +12,11 @@ a sekce `training` nastavuje beta, délku rolloutů, replay a optimalizaci.
 Výchozí checkpoint odpovídá běhu Chairman nastavenému v původním GS videu.
 Závislosti jsou v [requirements-dagger.txt](../../requirements-dagger.txt).
 Torchvision má odpovídat verzi PyTorche a CUDA v prostředí Genesis.
+Na clusteru zjistíš verzi CUDA použité PyTorchem příkazem
+`python -c 'import torch; print(torch.version.cuda)'`. Před spuštěním
+načti odpovídající modul CUDA a ověř `nvcc --version`. Kořen toolkitu lze
+nastavit v `CUDA_HOME` nebo `student.gs.cuda_home`. První spuštění může
+několik minut kompilovat CUDA rozšíření `gsplat`.
 Na clusteru lze do `student.pretrained_weights` dát cestu k lokálním ImageNet
 vahám ResNet-18. Výchozí volba používá cache torchvision.
 

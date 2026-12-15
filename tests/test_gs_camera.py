@@ -1,4 +1,5 @@
 import io
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -9,6 +10,17 @@ from bridge.pose_bridge import PoseBridge
 from core import MountedCameraConfig
 from utils import experiment
 from utils.modules import integration
+
+
+def test_cuda_backend_reports_disabled_gsplat_before_loading_scene(monkeypatch):
+    from bridge import cuda_renderer
+
+    monkeypatch.setattr(cuda_renderer, "cuda_toolkit", lambda *_: None)
+    monkeypatch.setitem(sys.modules, "gaussian_renderer", SimpleNamespace(load_ply=lambda _: pytest.fail("Read a PLY")))
+    monkeypatch.setitem(sys.modules, "gsplat.cuda",
+                        SimpleNamespace(_backend=SimpleNamespace(_C=None), _wrapper=object()))
+    with pytest.raises(RuntimeError, match=r"gsplat CUDA extension is unavailable.*nvcc.*CUDA_HOME"):
+        cuda_renderer.prepare_cuda_backend(None, {})
 
 
 @pytest.mark.parametrize("model", ["chair", "chair2"])

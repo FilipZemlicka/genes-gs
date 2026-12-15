@@ -14,7 +14,7 @@ from .gaussian_scene import cuda_toolkit, gaussian_scene
 from .pose_bridge import camera_matrix
 
 
-def _cuda_backend(scenario, settings):
+def prepare_cuda_backend(scenario, settings):
     toolkit = cuda_toolkit(scenario, settings.get("cuda_home"))
     if toolkit is not None:
         nvcc = toolkit / "bin/nvcc"
@@ -32,8 +32,10 @@ def _cuda_backend(scenario, settings):
         os.environ[distutils_key] = "stdlib"
     try:
         from torch.utils import cpp_extension
+        if toolkit is not None:
+            cpp_extension.CUDA_HOME = str(toolkit)
         from gaussian_renderer import load_ply
-        from gsplat.cuda import _wrapper
+        from gsplat.cuda import _backend, _wrapper
     except ImportError as exc:
         raise RuntimeError("Install requirements-gs.txt in the Genesis Python environment") from exc
     finally:
@@ -42,8 +44,12 @@ def _cuda_backend(scenario, settings):
                 del os.environ[distutils_key]
             else:
                 os.environ[distutils_key] = previous
-    if toolkit is not None:
-        cpp_extension.CUDA_HOME = str(toolkit)
+    if _backend._C is None:
+        raise RuntimeError(
+            "gsplat CUDA extension is unavailable. Load a CUDA toolkit with nvcc "
+            f"compatible with this PyTorch build (CUDA {torch.version.cuda}). "
+            "Set CUDA_HOME, student.gs.cuda_home or video.gs.cuda_home to the toolkit directory containing bin/nvcc."
+        )
     return load_ply, _wrapper
 
 
@@ -90,7 +96,7 @@ class CUDAPoseBridge:
         self.device = state.robot.links.position.device
         if self.device.type != "cuda":
             raise ValueError("The in-process GS bridge requires Genesis tensors on CUDA")
-        load_ply, self._kernels = _cuda_backend(scenario, settings)
+        load_ply, self._kernels = prepare_cuda_backend(scenario, settings)
         self.dtype = dtype
         self.shape = (camera.height, camera.width, 3)
         self._link_names = state.robot.links.names

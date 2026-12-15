@@ -351,7 +351,7 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None, st
             if student_video_output is not None:
                 # The policy samples its RGB at the start of the control step,
                 # after Genesis may already have queued a frame for this time.
-                last_student_rgb = action_info["student_rgb"]
+                last_student_rgb = action_info.get("student_rgb")
                 write_student_frames()
             obs, rewards = env.step(actions)
             update_table()

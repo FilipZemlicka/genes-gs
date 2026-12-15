@@ -103,7 +103,7 @@ def _evaluation_checkpoints(cfg):
 
 
 def run(cfg):
-    from bridge.cuda_renderer import CUDAPoseBridge
+    from bridge.cuda_renderer import CUDAPoseBridge, prepare_cuda_backend
     from configs.g1 import with_unitree_upper_body_pd
     from env.chairman_env_sk import ChairmanEnvSK
     from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
@@ -149,6 +149,8 @@ def run(cfg):
     control = teacher_config.get("control", {})
     if control.get("pd_profile") == "unitree_rl_lab":
         scenario = replace(scenario, robot=with_unitree_upper_body_pd(scenario.robot))
+    print("Preparing gsplat CUDA extension (first run may compile it)...", flush=True)
+    prepare_cuda_backend(scenario, student["gs"])
     with ExitStack() as stack:
         adapter = stack.enter_context(ChairmanEnvSK(
             scenario, teacher_config, decimation=cfg["environment"]["decimation"],
