@@ -1,0 +1,34 @@
+extends:
+  - chairman_skrl/base.yaml
+output_directory: outputs/chairman_dagger
+
+environment:
+  backend: cuda
+  num_envs: 100
+  headless: true
+  room: room
+  reset_curriculum: false
+  snapshot_directory: outputs/snapshots/chairman_dagger
+
+student:
+  imu_link: imu_in_pelvis
+  gru_size: 256
+  shared_hidden_dims: [512, 256]
+  head_hidden_dims: [128]
+  pretrained_weights: null  # torchvision ImageNet weights, or path to a local ResNet-18 state dict
+  camera_interval_steps: 5  # 10 Hz RGB at the default 50 Hz control rate
+  camera:
+    name: student
+    link: head_link
+    position: [0.12, 0.0, 0.5]
+    look_at: [1.12, 0.0, 0.25]
+    up: [0.0, 0.0, 1.0]
+    width: 640
+    height: 360
+    fov: 60.0
+  gs:
+    batch_size: 4
+    sh_degree: null
+    radius_clip: 0.0
+    cuda_home: null
+    compile_jobs: 2

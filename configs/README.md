@@ -4,9 +4,16 @@ Větev se šesti politikami přes knihovnu **skrl IPPO** se spouští přes
 `main_skrl.py`; její kompletní konfigurace a příklady jsou v
 [chairman_skrl/README.md](chairman_skrl/README.md).
 
+Vizuální student DAgger se spouští přes `python main.py chairman_dagger/train`.
+Konfiguraci sběru sekvencí, evaluace a videa popisuje
+[chairman_dagger/README.md](chairman_dagger/README.md).
+
 ```text
 configs/
-├── g1.py                       # jediná fyzická konfigurace G1 (RobotConfig)
+├── robots/g1.py                # G1, kloubové parametry, URDF a složka splatů
+├── assets/chair/chair.py       # židle, URDF a kalibrace splatu k linku
+├── assets/chair2/chair2.py     # druhá varianta fyzické židle
+├── rooms/room/room.py          # sken místnosti a jeho transformace do scény
 └── chairman/
     ├── train_ppo.yaml          # skutečný trénink šesti PPO sítí
     ├── eval_ppo.yaml           # všechny checkpointy → CSV + šest grafů
@@ -15,14 +22,14 @@ configs/
     └── policies/ppo.yaml       # architektury sítí, vstupy a PPO hyperparametry
 ```
 
-G1 se nastavuje v `configs/g1.py`. `G1_CONFIG` je instance `core.robot.RobotConfig`;
+G1 se nastavuje v `configs/robots/g1.py`. `G1_CONFIG` je instance `core.robot.RobotConfig`;
 tabulka `JOINTS` definuje pro každý kloub `(kp, kd, torque_limit, lower_limit,
 upper_limit, initial_position)`. Z ní se odvozují všechny kloubové parametry
 i jejich pořadí. Soubor obsahuje také cesty k URDF, modelu chůze a Gaussian
 souborům, jména linků, výchozí pózu a volby importu.
 
 ```python
-from configs.g1 import make_g1_config
+from configs.robots.g1 import make_g1_config
 
 robot = make_g1_config()              # pevná základna podle původního configu
 walking_robot = make_g1_config(fixed=False)
@@ -31,7 +38,7 @@ walking_robot = make_g1_config(fixed=False)
 Každé volání vrátí nezávislou kopii konfigurace. `main.py` i joint demo používají
 tento zdroj; běhové `free_base`, `robot_position` a případně `robot_urdf` ho mohou
 přepsat. Python kód v `data/robot/g1` není; jména a parametry se importují přímo
-z `configs.g1`, inference chůze je v `utils/walk.py`, mapování splatů v
+z `configs.robots.g1`, inference chůze je v `utils/walk.py`, mapování splatů v
 `utils/gaussians.py` a obecné čtení URDF limitů v `utils/urdf.py`.
 Původní actuator `stiffness/damping` jsou zde `kp/kd`;
 pasivní `stiffness/damping` se ponechávají modelu. Globální přepínače kolizí
@@ -40,15 +47,27 @@ konfigurace používané tímto Genesis URDF rozhraním.
 
 ## Objekty a kamery ve scéně
 
-V `configs/chairman/base.yaml` a `configs/chairman_skrl/base.yaml` mají objekty
-a kamery vlastní seznamy pojmenovaných položek pod `environment.assets` a
-`environment.cameras`. Pro výměnu židle změň `environment.assets.chair.file`.
-Stejnou cestu můžeš přepsat v odvozeném YAML nebo přes parametr
-`environment.assets.chair.file=data/assets/chair_v2/urdf/chair.urdf`.
-Další objekt přidáš pod vlastním jménem a nastavíš mu `file`, `morph`
-(`urdf` nebo `mesh`), `fixed` a `pose.position`, případně `pose.quaternion`
-v pořadí WXYZ. Tato póza platí při vytvoření scény. Chairman při resetu
-fáze 0 vybírá pózu robota a židle podle `task/chairman/reset.py`.
+Scéna odkazuje na modely jménem. Odkaz `chair: chair` přiřadí model
+z `configs/assets/chair/chair.py` objektu, který úloha zná jako `chair`.
+
+```yaml
+environment:
+  robot: g1
+  assets:
+    chair: chair
+  room: room
+```
+
+Varianta `chair: {model: chair2}` používá URDF i splat druhé židle.
+Mapování s `model` může obsahovat i scénové přepisy jako `file` a `pose`.
+Dosavadní definice s `file`, `morph` (`urdf` nebo `mesh`) a `pose` fungují
+pro vlastní objekty. Fyzická `pose` platí při vytvoření scény. Chairman při
+resetu fáze 0 vybírá pózu robota a židle podle `task/chairman/reset.py`.
+
+V profilu židle určuje `gaussian.pose` lokální posun a orientaci splatu vůči
+`gaussian.pose_link`. Bridge po této korekci přidá aktuální pózu linku z Genesis.
+Kvaterniony jsou v pořadí WXYZ. `gaussian.scale` je násobek fyzického měřítka.
+Profil místnosti nastavuje pózu skenu a jeho měřítko ve světě.
 
 Kamera má vlastní `position`, `look_at`, `up`, `width`, `height`, `fov` a
 volitelný `env_index`. Položka `enabled: false` umožňuje použít kameru jen pro

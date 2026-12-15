@@ -4,10 +4,11 @@ mode: eval_video
 environment:
   num_envs: 1
   headless: false
+  room: room
 evaluation:
-  model_directory: outputs/chairman_skrl/g1_skrl_ippo_multi_gpu_20261210_183358_753134_utc
+  model_directory: outputs/chairman_skrl/g1_skrl_ippo_multi_gpu_20261211_193750_166439_utc
 video:
-  checkpoint: checkpoint_004953600000.pt
+  checkpoint: checkpoint_004608000000.pt
   output: null
   view: third_person
   seconds: 50.0
@@ -15,8 +16,12 @@ video:
   fps: 50  # one frame per control step at the default 50 Hz
   table: true  # show a live window with upper-body joint positions and targets
   diagnostic_graphs: true  # save reward plots by stage and policy totals for the first episode
-  render_GS: false  # open a live GS-Playground preview alongside the Genesis video
+  render_GS: true  # open a live GS-Playground preview alongside the Genesis video
   gs:
+    backend: cuda  # in-process CUDA; worker uses the external GS-Playground Python
+    batch_size: 4  # maximum number of worlds rasterized per batch
+    sh_degree: null  # use each PLY's full color model; 0 uses view-independent colors
+    radius_clip: 0.0  # skip Gaussians up to this radius in pixels
     camera: evaluation  # fixed third-person view; use student for the head-mounted view
     camera_overrides:
       evaluation:  # inside the scanned room, shared with the Genesis evaluation camera
@@ -27,16 +32,6 @@ video:
     cuda_home: null  # use CUDA_HOME or the simulation environment's toolkit
     timeout_seconds: 600
     compile_jobs: 2
-    assets:
-      chair:
-        gaussian_file: data/assets/chair2/gaussians/chair.ply
-        pose_link: base_link
-    room:
-      enabled: true
-      gaussian_file: data/rooms/room/gaussians/splat_2.ply
-      position: [0.0, 0.0, 1.7]
-      quaternion: [0.707, -0.012, 0.012, -0.707]  # WXYZ from the room calibration
-      scale: 3.634
   camera: evaluation
   width: 1280  # optional override for the selected camera
   height: 720  # optional override for the selected camera

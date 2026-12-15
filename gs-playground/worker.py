@@ -41,14 +41,15 @@ def main():
                     room = room_description(cfg["room"])
                     gaussians["background"] = room["file"]
                 renderer = GSRenderer(gaussians)
+                transform = integration("gs-playground/gaussian_transform.py").transform_gaussian_object
                 if cfg["room"]["enabled"]:
-                    integration("gs-playground/gaussian_transform.py").transform_gaussian_object(
-                        renderer, "background", room["position"], room["quaternion"], room["scale"])
+                    transform(renderer, "background", room["position"], room["quaternion"], room["scale"])
                 for name, asset in cfg["assets"].items():
-                    if "asset:"+name in gaussians and asset.get("scale", 1.0) != 1:
-                        integration("gs-playground/gaussian_transform.py").transform_gaussian_object(
-                            renderer, "asset:"+name, [0,0,0], [1,0,0,0], asset["scale"])
-                # Pose updates transform these originals on every frame.
+                    key = "asset:" + name
+                    if key in gaussians:
+                        transform(renderer, key, asset.get("position", (0, 0, 0)),
+                                  asset.get("quaternion", (1, 0, 0, 0)), asset.get("scale", 1.0))
+                # Cache points in the simulated link frame before applying each world's live pose.
                 renderer.gau_ori_xyz_all_cu.copy_(renderer.gaussians.xyz)
                 renderer.gau_ori_rot_all_cu.copy_(renderer.gaussians.rot)
                 linked = apply_pose_driven_gaussian_links(renderer, links)

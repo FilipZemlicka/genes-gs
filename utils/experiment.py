@@ -64,6 +64,8 @@ def load_run_config(name, overrides=()):
             raise ValueError("video.diagnostic_graphs must be boolean")
         if type(video.get("render_GS", False)) is not bool:
             raise ValueError("video.render_GS must be boolean")
+        if video.get("gs", {}).get("backend", "worker") not in ("cuda", "worker"):
+            raise ValueError("video.gs.backend must be cuda or worker")
         if any(value is not None and (type(value) is not int or value < 2 or value % 2)
                for value in (video.get("width"), video.get("height"))):
             raise ValueError("Video width/height overrides must be positive even integers")
@@ -264,7 +266,7 @@ def run_legacy_experiment(cfg, *, env_factory=None):
 
 
 @torch.no_grad()
-def record_video(env, policy, settings, output, *, diagnostic_directory=None):
+def record_video(env, policy, settings, output, *, diagnostic_directory=None, student_video_output=None):
     obs, _ = env.reset(stage0_only=True)
     diagnostics = VideoRewardDiagnostics(env.reward_manager) if diagnostic_directory is not None else None
     steps = max(1,ceil(settings["seconds"]/env.control_dt))
@@ -281,7 +283,7 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
         state = env.sim.get_camera_state(settings.get("camera", "evaluation"),render=True)
         if gs_preview is not None and gs_preview.is_open:
             scene = env.state
-            gs_preview.update(gs_bridge.render_camera(scene, gs_camera), scene)
+            gs_preview.update(gs_frame(scene), scene)
         return state.rgb.numpy()
 
     def update_table():
@@ -289,16 +291,51 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
             table.update(env.state.robot.joints.position[0], env.last_joint_targets[0])
 
     with ExitStack() as stack:
+        fpv_writer = None
+        fpv_frame_index = 0
+        last_student_rgb = downloaded_rgb = fpv_frame = None
+
+        def write_student_frames():
+            nonlocal fpv_writer, fpv_frame_index, downloaded_rgb, fpv_frame
+            if fpv_frame_index == frame_index:
+                return
+            if last_student_rgb is None:
+                raise RuntimeError("The student did not provide an FPV image for video recording")
+            if last_student_rgb is not downloaded_rgb:
+                fpv_frame = last_student_rgb.cpu().numpy()
+                downloaded_rgb = last_student_rgb
+            if fpv_writer is None:
+                height, width = fpv_frame.shape[:2]
+                fpv_writer = stack.enter_context(FFmpegVideoWriter(
+                    student_video_output, width=width, height=height, fps=settings["fps"]))
+            for _ in range(frame_index - fpv_frame_index):
+                fpv_writer.add(fpv_frame)
+            fpv_frame_index = frame_index
+
         if settings.get("render_GS", False):
-            from bridge.pose_bridge import PoseBridge
             from utils.gs_preview import GSPreview
 
             gs_settings = settings["gs"]
             gs_camera = next(camera for camera in env.scenario.cameras if camera.name == gs_settings["camera"])
             gs_preview = stack.enter_context(GSPreview(gs_camera.name))
             if gs_preview.is_open:
-                gs_bridge = PoseBridge.from_scenario(env.scenario, gs_settings)
-                stack.callback(gs_bridge.close)
+                if gs_settings.get("backend", "worker") == "cuda":
+                    from bridge.cuda_renderer import CUDAPoseBridge
+
+                    gs_bridge = CUDAPoseBridge(env.scenario, gs_camera, env.state, settings=gs_settings, dtype=torch.uint8)
+                    worlds = slice(gs_camera.env_index, gs_camera.env_index + 1)
+
+                    def gs_frame(scene):
+                        # The desktop preview is the RGB consumer that needs a host copy.
+                        return gs_bridge.render(scene, worlds)[0].cpu()
+                else:
+                    from bridge.pose_bridge import PoseBridge
+
+                    gs_bridge = PoseBridge.from_scenario(env.scenario, gs_settings)
+                    stack.callback(gs_bridge.close)
+
+                    def gs_frame(scene):
+                        return gs_bridge.render_camera(scene, gs_camera)
         if settings.get("table", False):
             table = stack.enter_context(JointPositionWindow(
                 env.action_names[:-3], env.state.robot.joints.names,
@@ -310,7 +347,12 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
         writer.add(first_frame)
         for step in range(steps):
             stage_steps[int(env.state.stage[0])] += 1
-            actions, _ = policy.act(obs,deterministic=True)
+            actions, action_info = policy.act(obs,deterministic=True)
+            if student_video_output is not None:
+                # The policy samples its RGB at the start of the control step,
+                # after Genesis may already have queued a frame for this time.
+                last_student_rgb = action_info["student_rgb"]
+                write_student_frames()
             obs, rewards = env.step(actions)
             update_table()
             done = bool(env.last_step_info["done"][0])
@@ -331,6 +373,9 @@ def record_video(env, policy, settings, output, *, diagnostic_directory=None):
                       f"{settings['seconds']:g} s: episode ended and video.stop_on_done=true. "
                       "Set video.stop_on_done=false to continue recording across episode resets.",flush=True)
                 break
+        if student_video_output is not None:
+            # Use the last observed image for a final frame after the last action.
+            write_student_frames()
     if diagnostics is not None:
         print(f"Reward diagnostics: {diagnostics.write(diagnostic_directory, elapsed)}", flush=True)
     print(f"Video timing: {elapsed:.2f} s simulated at {1/env.control_dt:g} Hz, "

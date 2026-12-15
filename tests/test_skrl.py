@@ -442,7 +442,8 @@ def test_genesis_training_evaluation_and_video(request, tmp_path):
         video = tiny_config('video')
         video['environment'].update(backend='cuda', stage_time_limits=[.03] * 6)
         video['evaluation']['model_directory'] = str(directory)
-        video['video'].update(checkpoint=checkpoint.name, view=view, seconds=.06, width=64, height=64, table=False)
+        video['video'].update(checkpoint=checkpoint.name, view=view, seconds=.06, width=64, height=64,
+                              table=False, render_GS=False)
         path = run(video)
         probe = subprocess.run(
             ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',

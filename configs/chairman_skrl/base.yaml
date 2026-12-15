@@ -19,17 +19,13 @@ environment:
   env_spacing:
   - 3.0
   - 3.0
-  robot_position:
-  - 0.0
-  - 0.0
-  - 0.8
+  robot: g1
+  robot_position: null  # optional override of the named robot's spawn position
   assets:
     chair:
-      file: data/assets/chair/urdf/chair.urdf
-      morph: urdf
-      fixed: true
-      pose:
-        position: [0.9, 0.0, 0.03]
+      model: chair
+      file: null  # optional override of the named asset's physical model
+  room: null  # use room for the scanned background in a visual run
   cameras:
     evaluation:
       enabled: false  # video.camera activates this camera in video mode

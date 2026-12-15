@@ -1,0 +1,25 @@
+extends:
+  - chairman_dagger/base.yaml
+mode: train
+
+teacher:
+  checkpoint: outputs/chairman_skrl/g1_skrl_ippo_multi_gpu_20261211_193750_166439_utc/checkpoint_004608000000.pt
+
+training:
+  model_name: g1_visual_dagger
+  iterations: 1000
+  rollout_steps: 32
+  beta: 1.0  # probability of using the complete teacher action per env and control step
+  beta_decay: 0.99  # applied once per iteration
+  beta_min: 0.0
+  replay_steps: 512  # time steps retained per env
+  burn_in: 8
+  sequence_length: 16
+  minibatch_sequences: 32
+  updates_per_iteration: 16
+  learning_rate: 0.0003
+  max_grad_norm: 5.0
+  save_interval: 25
+  save_replay: true
+  tensorboard: true
+  checkpoint: null  # optional student checkpoint for resume

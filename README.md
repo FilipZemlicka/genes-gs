@@ -26,7 +26,7 @@ Typované konfigurace scény jsou rozdělené podle účelu v `core/`:
 
 Všechny tyto třídy lze nadále importovat přímo z `core`.
 
-Konkrétní hodnoty G1 jsou na jednom místě v [configs/g1.py](configs/g1.py).
+Konkrétní hodnoty G1 jsou na jednom místě v [configs/robots/g1.py](configs/robots/g1.py).
 `make_g1_config()` vytvoří nezávislou instanci `RobotConfig`; používá ji
 hlavní běh i joint demo. Zde se upravují gainy, momenty, polohové limity,
 výchozí klouby, URDF a Gaussian modely.
@@ -296,9 +296,10 @@ zůstávají samostatnými závislostmi.
 
 Židle používá původní URDF s ukotveným kořenem a posuvnými/otočným kloubem;
 `fixed: true` kotví kořen, pohyblivý díl `base_link` se může posouvat. Proto se při
-kontrole odtažení i GS vykreslování sleduje `assets.chair.pose_link`, nikoli kořen.
-GS model židle je jednoduchá povrchová aproximace meshe, ne natrénovaný fotorealistický
-splat. Lze ji znovu vytvořit (navíc vyžaduje trimesh a scipy):
+kontrole odtažení i GS vykreslování sleduje `base_link`. Nastavení židle včetně
+cesty ke splatu a jeho lokální kalibrace je v `configs/assets/chair/chair.py`.
+Skript níže vyžaduje trimesh a scipy a vytvoří samostatný soubor
+`chair_proxy.ply`, povrchovou aproximaci URDF meshe v soustavě `base_link`.
 
 ```bash
 python scripts/build_chair_gaussians.py --count 4000

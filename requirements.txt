@@ -6,4 +6,4 @@ torch>=2.2
 tensorboard>=2.14
 pytest>=8.0
 # Physics: install Genesis separately in its existing environment.
-# Visual observations: use the existing gs_playground environment.
+# In-process CUDA Gaussian cameras: install requirements-gs.txt.

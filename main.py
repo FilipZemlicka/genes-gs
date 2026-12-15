@@ -3,6 +3,9 @@
     python main.py chairman/train_ppo
     python main.py chairman/eval_ppo
     python main.py chairman/eval_ppo_video
+    python main.py chairman_dagger/train
+    python main.py chairman_dagger/eval
+    python main.py chairman_dagger/video
 
     python main.py --no-headless
     python main.py --headless --num-envs 4 --seconds 5
@@ -15,14 +18,16 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from copy import deepcopy
+from dataclasses import replace
 from math import ceil, isfinite
 from pathlib import Path
 import shutil
 
 import torch
 
-from core import AssetConfig, CameraConfig, MountedCameraConfig, Pose, Scenario
-from configs.g1 import G1_CONFIG, make_g1_config
+from core import CameraConfig, MountedCameraConfig, Scenario
+from configs.scene import asset_config, robot_config, room_config
 from env.chairman_env import ChairmanEnv
 from utils.config import read_yaml_config
 from utils.video import FFmpegVideoWriter
@@ -42,11 +47,13 @@ def make_scenario(args) -> Scenario:
             assets = defaults["assets"]
         if cameras is None:
             cameras = defaults["cameras"]
-    asset_configs = []
-    for name, config in assets.items():
-        options = dict(config)
-        pose = Pose(**{key: tuple(value) for key, value in options.pop("pose", {}).items()})
-        asset_configs.append(AssetConfig(name=name, pose=pose, **options))
+    robot = deepcopy(robot_config(getattr(args, "robot", "g1")))
+    robot_position = getattr(args, "robot_position", None)
+    if robot_position is not None:
+        robot = replace(robot, pose=replace(robot.pose, position=tuple(robot_position)))
+    robot_urdf = getattr(args, "robot_urdf", None)
+    if robot_urdf is not None:
+        robot = replace(robot, file=robot_urdf, urdf_file=robot_urdf)
     camera_configs = []
     for name, config in cameras.items():
         options = dict(config)
@@ -57,12 +64,9 @@ def make_scenario(args) -> Scenario:
             camera_type = MountedCameraConfig if "link" in options else CameraConfig
             camera_configs.append(camera_type(name=name, **options))
     return Scenario(
-        robot=make_g1_config(
-            urdf_file=getattr(args, "robot_urdf", G1_CONFIG.urdf_file),
-            pose=Pose(position=tuple(getattr(args, "robot_position", G1_CONFIG.pose.position))),
-            fixed=not args.free_base,
-        ),
-        assets=tuple(asset_configs),
+        robot=replace(robot, fixed=not args.free_base),
+        assets=tuple(asset_config(name, spec) for name, spec in assets.items()),
+        room=room_config(getattr(args, "room", None)),
         cameras=tuple(camera_configs),
         num_envs=args.num_envs, env_spacing=tuple(getattr(args,"env_spacing",(3.,3.))), dt=getattr(args,"dt",.005),
         backend=args.backend, seed=args.seed,
@@ -147,7 +151,7 @@ def run(args):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("config", nargs="?", help="Run config: chairman/train_ppo, chairman/eval_ppo or chairman/eval_ppo_video")
+    parser.add_argument("config", nargs="?", help="Run config, e.g. chairman/train_ppo or chairman_dagger/train")
     parser.add_argument("overrides", nargs="*", help="YAML overrides: environment.num_envs=2 training.iterations=1")
     parser.add_argument("--print-config", action="store_true")
     parser.add_argument("--backend", choices=("cuda", "cpu"), default="cuda")
@@ -198,7 +202,10 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     if args.config:
-        from utils.experiment import load_run_config, run_experiment
+        if args.config.split("/", 1)[0] == "chairman_dagger":
+            from policy.dagger.run import load_config as load_run_config, run as run_experiment
+        else:
+            from utils.experiment import load_run_config, run_experiment
         overrides = list(args.overrides)
         if args.headless is not None:
             overrides.append(f"environment.headless={'true' if args.headless else 'false'}")

@@ -108,13 +108,13 @@ def evaluate_checkpoint(env, policy, settings, checkpoint, x_step):
     return summary, rows
 
 
-def write_evaluation(output, summaries, episodes, num_stages, task):
+def write_evaluation(output, summaries, episodes, num_stages, task, *, algorithm="PPO", prefix="eval_ppo"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
-    for filename, rows in (("eval_ppo_summary.csv", summaries), ("eval_ppo_episodes.csv", episodes)):
+    for filename, rows in ((f"{prefix}_summary.csv", summaries), (f"{prefix}_episodes.csv", episodes)):
         fields = list(rows[0]) if rows else ["checkpoint", "x_step", "episode_index", "env_id", "episode_reward", "episode_length", "success", "end_stage", "chair_displacement_xy"]
         with (output/filename).open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields)
@@ -132,14 +132,14 @@ def write_evaluation(output, summaries, episodes, num_stages, task):
         mean, std = column(f"mean_{metric}"), column(f"std_{metric}")
         ax.plot(steps, mean, marker="o", label=f"Mean {metric}")
         ax.fill_between(steps, mean-std, mean+std, alpha=.2, label="±1 std")
-        ax.set(title=f"PPO Evaluation - {title} ({task})", xlabel="Training Steps", ylabel=ylabel)
+        ax.set(title=f"{algorithm} Evaluation - {title} ({task})", xlabel="Training Steps", ylabel=ylabel)
         ax.grid(True); ax.legend(); fig.tight_layout()
-        fig.savefig(output/f"eval_ppo_{filename}.png"); plt.close(fig)
+        fig.savefig(output/f"{prefix}_{filename}.png"); plt.close(fig)
     fig, ax = plt.subplots(figsize=(10,5))
     ax.plot(steps, column("success_rate"), marker="o", label="Success rate")
-    ax.set(title=f"PPO Evaluation - Success Rate ({task})", xlabel="Training Steps", ylabel="Success Rate", ylim=(-.05,1.05))
+    ax.set(title=f"{algorithm} Evaluation - Success Rate ({task})", xlabel="Training Steps", ylabel="Success Rate", ylim=(-.05,1.05))
     ax.grid(True); ax.legend(); fig.tight_layout()
-    fig.savefig(output/"eval_ppo_success_plot.png"); plt.close(fig)
+    fig.savefig(output/f"{prefix}_success_plot.png"); plt.close(fig)
     fig, ax = plt.subplots(figsize=(max(12,len(steps)*.7),6))
     x, bottom = np.arange(len(steps)), np.zeros(len(steps))
     for sid in range(num_stages):
@@ -149,14 +149,14 @@ def write_evaluation(output, summaries, episodes, num_stages, task):
     offset = max(5., .03*float(bottom.max()))
     for i, rate in enumerate(column("success_rate")):
         ax.text(i,bottom[i]+offset,f"{'✓' if rate > 0 else '✗'} {rate:.0%}",ha="center",fontsize=9)
-    ax.set(title=f"PPO Evaluation - Episode Length Split by Stage ({task})", xlabel="Training Steps / Checkpoint", ylabel="Average Steps per Episode", ylim=(0,float(bottom.max())+4*offset))
+    ax.set(title=f"{algorithm} Evaluation - Episode Length Split by Stage ({task})", xlabel="Training Steps / Checkpoint", ylabel="Average Steps per Episode", ylim=(0,float(bottom.max())+4*offset))
     ax.set_xticks(x, [str(s) for s in steps],rotation=45,ha="right")
     ax.legend(title="Stage"); ax.grid(axis="y",alpha=.3); fig.tight_layout()
-    fig.savefig(output/"eval_ppo_stage_stacked_bar.png"); plt.close(fig)
+    fig.savefig(output/f"{prefix}_stage_stacked_bar.png"); plt.close(fig)
     fig, ax = plt.subplots(figsize=(10,5))
     for sid in range(num_stages):
         ax.plot(steps,column(f"end_stage_{sid}_count"),marker="o",label=f"Stage {sid}")
     ax.plot(steps,column("success_count"),marker="o",linestyle="--",linewidth=2.5,label="Task success")
-    ax.set(title=f"PPO Evaluation - Number of Environments Ending in Each Stage ({task})", xlabel="Training Steps / Checkpoint", ylabel="Number of environments", ylim=(0,max(column("requested_eval_episodes"))+1))
+    ax.set(title=f"{algorithm} Evaluation - Number of Environments Ending in Each Stage ({task})", xlabel="Training Steps / Checkpoint", ylabel="Number of environments", ylim=(0,max(column("requested_eval_episodes"))+1))
     ax.grid(True); ax.legend(); fig.tight_layout()
-    fig.savefig(output/"eval_ppo_end_stage_counts_plot.png"); plt.close(fig)
+    fig.savefig(output/f"{prefix}_end_stage_counts_plot.png"); plt.close(fig)

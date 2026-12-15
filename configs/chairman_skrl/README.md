@@ -18,7 +18,7 @@ evaluaci i video. Všechny jeho YAML konfigurace jsou v této složce:
 | `eval.yaml` | Adresář checkpointů a nastavení evaluace |
 | `video.yaml` | Výběr checkpointu, nastavení videa a živý panel kloubů |
 
-Fyzické parametry robota určuje `configs/g1.py` a profil v `policy.control`. YAML `extends` se
+Fyzické parametry robota určuje `configs/robots/g1.py` a profil v `policy.control`. YAML `extends` se
 počítá od `configs/`, ostatní relativní cesty od kořene projektu.
 `video.yaml` dědí adresář checkpointů z `eval.yaml`.
 
@@ -199,12 +199,46 @@ oba renderery stejný pohled zevnitř naskenované místnosti podle
 python main_skrl.py chairman_skrl/video video.render_GS=true
 ```
 
-Náhled potřebuje grafickou relaci s Tkinterem a prostředí GS-Playground s CUDA.
-Cesty se nastavují přes `video.gs.gs_root`, `video.gs.python` a
-`video.gs.cuda_home`. První vykreslení může kompilovat rozšíření `gsplat`.
-Pro čtení snímků v kódu použij `PoseBridge.from_scenario(scenario, gs_settings)`
-a `bridge.render_camera(scene_state, camera_config)`, které vrací RGB `uint8`
-tvaru `[H, W, 3]`. Jeden snapshot je zdrojem póz robota, židle i kamery.
+Výchozí `video.gs.backend: cuda` vykresluje přímo v procesu Genesis a potřebuje
+balíčky v témže Python prostředí. Nainstaluj je pomocí
+`python -m pip install -r requirements-gs.txt`. První použití může vyžadovat
+kompilaci `gsplat` přes CUDA toolkit kompatibilní s nainstalovaným PyTorchem.
+Toolkitu lze nastavit cestu přes `video.gs.cuda_home` nebo `CUDA_HOME`. Při
+spuštění na více GPU připrav kompilaci na každém uzlu jedním procesem předem.
+`video.gs.backend=worker` použije samostatné prostředí podle `video.gs.gs_root`,
+`video.gs.python` a `video.gs.cuda_home`. Živé okno potřebuje Tkinter a kopíruje
+hotový snímek do hostitelské paměti až pro zobrazení.
+Židli vybírá `environment.assets.chair` a sken místnosti `environment.room`.
+Kalibraci Gaussian židle vůči fyzickému linku nastavíš v
+`configs/assets/chair/chair.py` v `gaussian.pose` a `gaussian.scale`.
+Model `chair2` lze vybrat příkazem
+`python main_skrl.py chairman_skrl/video environment.assets.chair=chair2`.
+
+### Obraz pro vizuálního studenta
+
+```python
+from bridge.cuda_renderer import CUDAPoseBridge
+from core.camera import MountedCameraConfig
+
+camera = MountedCameraConfig(name="student", link="head_link", width=160, height=120,
+                             position=(0.12, 0.0, 0.5), look_at=(1.12, 0.0, 0.25), fov=60.)
+bridge = CUDAPoseBridge(env.scenario, camera, env.state, settings={"batch_size": 4})
+rgb = bridge.render(env.state)  # CUDA float32 [num_envs, 120, 160, 3], RGB v [0, 1]
+```
+
+V ukázce je `env` instance `ChairmanEnv`, v adaptéru skrl je dostupná jako
+`env.core`. Pro scénu se skenem nastav `environment.room=room`.
+Inicializuj bridge jednou na každém tréninkovém procesu pro jeho
+lokální CUDA zařízení. Kamera může být samostatná konfigurace, takže Genesis
+nemusí zakládat svou vlastní renderovací kameru. `render(state, env_ids=ids, out=buffer)`
+přijímá vybrané světy jako CUDA `torch.long` tensor a může znovu použít výstupní
+buffer. Pro úložiště snímků lze vytvořit bridge s `dtype=torch.uint8`.
+
+Geometrie se načte jednou, dílčí dávky sdílejí soubory i GPU data modelů.
+Renderer promítá splaty v souřadnicích jednotlivých linků a společně je třídí
+podle scény, kamery a hloubky. `batch_size` omezuje počet obrazů v jednom
+výpočtu. `sh_degree=0` zapne barvy nezávislé na směru pohledu a kladná hodnota
+`radius_clip` vynechá splaty pod zvolenou velikostí v pixelech.
 
 ## Propojení
 

@@ -5,11 +5,11 @@ import os
 from pathlib import Path
 import select
 import subprocess
-import sys
 import tempfile
 import numpy as np
 import torch
 from utils.config import ROOT
+from .gaussian_scene import cuda_toolkit, gaussian_scene
 
 
 def camera_matrix(position, lookat, up):
@@ -32,23 +32,10 @@ class PoseBridge:
         for key in ("python", "gs_root"):
             # Keep the virtualenv's Python symlink so Python sees its pyvenv.cfg.
             rendering[key] = str((Path(scenario.project_root) / Path(rendering[key]).expanduser()).absolute())
-        cuda_home = rendering["cuda_home"] or os.environ.get("CUDA_HOME")
-        if cuda_home:
-            rendering["cuda_home"] = str(scenario.resolve_path(Path(cuda_home).expanduser()))
-        else:
-            candidates = (Path(sys.prefix) / "targets/x86_64-linux", Path(sys.prefix))
-            rendering["cuda_home"] = next((str(path) for path in candidates if (path / "bin/nvcc").is_file()), None)
+        toolkit = cuda_toolkit(scenario, rendering["cuda_home"])
+        rendering["cuda_home"] = str(toolkit) if toolkit is not None else None
 
-        assets = {}
-        for asset in scenario.assets:
-            spec = settings["assets"].get(asset.name)
-            if spec is None:
-                raise ValueError(f"GS camera needs a Gaussian file and pose_link for asset {asset.name!r}")
-            assets[asset.name] = {**spec, "scale": spec.get("scale", asset.scale)}
-        if scenario.robot.gaussian_dir is None:
-            raise ValueError("GS camera needs a robot Gaussian directory")
-        return cls(None, {"rendering": rendering, "assets": assets, "room": settings["room"],
-                          "robot": {"gaussian_dir": str(scenario.resolve_path(scenario.robot.gaussian_dir))}})
+        return cls(None, {"rendering": rendering, **gaussian_scene(scenario, settings)})
 
     def __init__(self, backend, cfg):
         self.backend, self.cfg = backend, cfg

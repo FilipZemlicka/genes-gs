@@ -316,7 +316,7 @@ def test_scene_uses_named_yaml_assets_and_cameras(train, video):
     cfg = load_run_config(video, [*overrides, "video.width=64", "video.height=null"])
     cfg["environment"]["cameras"]["side"] = dict(enabled=False, height=96, fov=40.,
                                                 up=[0., 1., 0.])
-    cfg["video"]["camera"] = "side"
+    cfg["video"].update(camera="side", render_GS=False)
     scenario = make_run_scenario(cfg)
     camera, = scenario.cameras
     assert (camera.name, camera.width, camera.height, camera.fov) == ("side", 64, 96, 40.)

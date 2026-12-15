@@ -1,0 +1,13 @@
+extends:
+  - chairman_dagger/base.yaml
+mode: eval
+
+evaluation:
+  model_directory: outputs/chairman_dagger/g1_visual_dagger_20261215_153023_474689_utc  # newest student run with checkpoints
+  checkpoint_pattern: checkpoint_*.pt
+  episodes: 8
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum
+  seed: 1
+  output_directory: null

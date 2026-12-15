@@ -1,0 +1,4 @@
+# Install in the Genesis training environment, using its existing CUDA PyTorch.
+gaussian-renderer==0.2.0
+gsplat==1.5.3
+ninja>=1.11
