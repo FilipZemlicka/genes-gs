@@ -8,6 +8,37 @@ Vizuální student DAgger se spouští přes `python main.py chairman_dagger/tra
 Konfiguraci sběru sekvencí, evaluace a videa popisuje
 [chairman_dagger/README.md](chairman_dagger/README.md).
 
+## Šum při tréninku a evaluaci Chairman
+
+Každá varianta má vlastní soubor s nastavením šumu.
+[`chairman_share/noise.yaml`](chairman_share/noise.yaml),
+[`chairman_skrl/noise.yaml`](chairman_skrl/noise.yaml),
+[`chairman_dagger/noise.yaml`](chairman_dagger/noise.yaml).
+
+Hodnoty `std` jsou směrodatné odchylky v jednotkách daného vstupu nebo povelu.
+Šum vstupů a povelů se zapíná samostatně přes `augmentation.observations.scale`
+a `augmentation.actions.scale`. Hodnota `0` šum vypne a `1` použije uvedené
+odchylky. Obě škály jsou ve výchozím nastavení nulové.
+
+```bash
+python main.py chairman_share/train augmentation.observations.scale=1
+python main_skrl.py chairman_skrl/train augmentation.observations.scale=1
+python main.py chairman_dagger/train augmentation.observations.scale=1 augmentation.rgb_brightness_std=0.03
+python main.py chairman_dagger/eval augmentation.observations.scale=1 augmentation.rgb_brightness_std=0.03
+```
+
+Stejné přepínače fungují v konfiguracích `eval` a `video`. Pro měření vlivu
+šumu spusť evaluaci stejného checkpointu se stejným seedem nejdřív s nulovými
+hodnotami a pak s hodnotami, které chceš otestovat.
+Pro distilaci nově natrénovaného sdíleného teachera nastav v DAgger tréninku
+`teacher.kind=chairman_share` a `teacher.checkpoint` na jeho uložený model.
+
+Teacher dostává šum do spojitých měření. DAgger používá čistý povel teachera
+jako cíl a ukládá přesně tu propriocepci a obrazové příznaky, které viděl
+student. `rgb_brightness_std` přidává jeden posun jasu na nový snímek jako
+podíl z rozsahu 0–255. Při zapnutém šumu akce se perturbace přidá k povelu,
+který byl vybrán pro vykonání, před limity kloubů a rychlosti změny povelu.
+
 ```text
 configs/
 ├── robots/g1.py                # G1, kloubové parametry, URDF a složka splatů

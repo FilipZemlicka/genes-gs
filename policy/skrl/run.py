@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
+import importlib
 import json
 import os
 from pathlib import Path
@@ -41,7 +42,7 @@ def load_config(name='chairman_skrl/train', overrides=()):
     return cfg
 
 
-def _resume_policy_matches(saved, requested, num_stages):
+def _resume_policy_matches(saved, requested, num_stages, *, task_name='chairman'):
     saved_settings, requested_settings = saved.copy(), requested.copy()
     for settings in (saved_settings, requested_settings):
         settings.pop('control', None)
@@ -52,28 +53,30 @@ def _resume_policy_matches(saved, requested, num_stages):
         return True
 
     # Older checkpoints may rely on the same weights through the task defaults.
-    from task.chairman import rewards
     from utils.rewards import RewardManager
+    rewards = importlib.import_module(f'task.{task_name}.rewards')
 
     return (RewardManager(saved, num_stages, 'cpu', task_module=rewards).weights
             == RewardManager(requested, num_stages, 'cpu', task_module=rewards).weights)
 
 
-def run(cfg, *, env_factory=None):
+def run(cfg, *, env_factory=None, policy_factory=None, read_checkpoint=None):
     if 'distributed' in cfg:
         from policy.skrl.distributed import DistributedRun
 
         with DistributedRun.from_config(cfg) as distributed:
-            return _run(cfg, env_factory, distributed=distributed)
+            return _run(cfg, env_factory, policy_factory, read_checkpoint, distributed=distributed)
     if int(os.environ.get('WORLD_SIZE', '1')) > 1:
         raise ValueError('Use chairman_skrl/big_train for distributed training')
-    return _run(cfg, env_factory)
+    return _run(cfg, env_factory, policy_factory, read_checkpoint)
 
 
-def _run(cfg, env_factory, *, distributed=None):
+def _run(cfg, env_factory, policy_factory, read_checkpoint, *, distributed=None):
     # Keep --print-config independent of skrl and Genesis installation/import.
     from env.chairman_env_sk import ChairmanEnvSK
-    from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
+    if policy_factory is None:
+        from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
+        policy_factory, read_checkpoint = SkrlIPPO, checkpoint_metadata
 
     if distributed is not None:
         distributed.check_collectives()
@@ -86,6 +89,7 @@ def _run(cfg, env_factory, *, distributed=None):
     debug = cfg.get('debug', False)
     policy_config = deepcopy(cfg['policy'])
     rollout_steps = cfg.get('training', {}).get('rollout_steps', 32)
+    task_name = cfg.get('task', 'chairman')
     checkpoint = None
     if debug:
         directory = project_path(cfg['output_directory'])
@@ -95,26 +99,29 @@ def _run(cfg, env_factory, *, distributed=None):
     elif mode == 'train':
         if cfg['training']['checkpoint']:
             checkpoint = project_path(cfg['training']['checkpoint'])
-            metadata = checkpoint_metadata(checkpoint)
+            metadata = read_checkpoint(checkpoint)
             saved_policy = metadata['policy_config']
-            if (metadata['rollout_steps'] != rollout_steps or not _resume_policy_matches(
-                    saved_policy, policy_config, len(cfg['environment']['stage_time_limits']))):
-                raise ValueError('Resume configuration must match the saved policy and rollout_steps')
+            if (metadata.get('task_name', 'chairman') != task_name or
+                    metadata['rollout_steps'] != rollout_steps or not _resume_policy_matches(
+                        saved_policy, policy_config, len(cfg['environment']['stage_time_limits']), task_name=task_name)):
+                raise ValueError('Resume configuration must match the saved task, policy and rollout_steps')
             policy_config = saved_policy
     else:
         directory = project_path(cfg['evaluation']['model_directory'])
         if mode == 'eval':
             checkpoints = discover_checkpoints(directory, cfg['evaluation']['checkpoint_pattern'])
-            metadata = checkpoint_metadata(checkpoints[0][1])
+            metadata = read_checkpoint(checkpoints[0][1])
         else:
             if shutil.which('ffmpeg') is None:
                 raise FileNotFoundError('Video recording requires ffmpeg')
             checkpoint = Path(cfg['video']['checkpoint']).expanduser()
             checkpoint = checkpoint if checkpoint.is_absolute() else directory / checkpoint
-            metadata = checkpoint_metadata(checkpoint)
+            metadata = read_checkpoint(checkpoint)
         # Use the trained architecture, input selections, algorithm and rewards.
         policy_config = metadata['policy_config']
         rollout_steps = metadata['rollout_steps']
+        task_name = metadata.get('task_name', 'chairman')
+    cfg = {**cfg, 'task': task_name}
     scenario = make_run_scenario(cfg)
     if distributed is not None:
         snapshot_directory = scenario.snapshot_directory
@@ -131,6 +138,10 @@ def _run(cfg, env_factory, *, distributed=None):
     if debug:
         options.update(debug=True, debug_command=cfg['debug_actions']['command'],
                        debug_joint_positions=cfg['debug_actions']['joint_positions'])
+    elif 'augmentation' in cfg:
+        augmentation = cfg['augmentation']
+        options.update(observation_noise=augmentation.get('observations'),
+                       action_noise=augmentation.get('actions'))
     if mode == 'eval_video':
         options['auto_reset'] = not cfg['video']['stop_on_done']
     with (env_factory or ChairmanEnvSK)(scenario, **options) as env, ExitStack() as stack:
@@ -139,7 +150,7 @@ def _run(cfg, env_factory, *, distributed=None):
         if distributed is not None:
             print(f"Rank {distributed.rank}: Genesis scene ready on {env.device} "
                   f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES', '')})", flush=True)
-        policy = SkrlIPPO(env, policy_config, rollout_steps=rollout_steps, training=mode == 'train')
+        policy = policy_factory(env, policy_config, rollout_steps=rollout_steps, training=mode == 'train')
         if mode == 'train':
             primary = distributed is None or distributed.is_primary
             label = f"{cfg['training']['model_name']}{'_debug' if debug else ''}"
@@ -214,7 +225,8 @@ def _run(cfg, env_factory, *, distributed=None):
                 summaries.append(summary)
                 episodes.extend(rows)
                 print(json.dumps(summary), flush=True)
-            write_evaluation(output, summaries, episodes, scenario.num_stages, 'chairman_skrl')
+            family = 'chairman_skrl' if policy_config['name'] == 'skrl_ippo' else policy_config['name']
+            write_evaluation(output, summaries, episodes, scenario.num_stages, family)
             print(f'Evaluation output: {output}', flush=True)
             return output
         if not debug:

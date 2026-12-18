@@ -98,6 +98,28 @@ class FakeWalker:
         self.reset_ids = ids.clone()
 
 
+def test_sensor_noise_leaves_state_clean_and_action_noise_goes_through_limits(monkeypatch):
+    monkeypatch.setattr(torch, "randn_like", torch.ones_like)
+    sim, walker = FakeSimulation(), FakeWalker()
+    env = ChairmanEnv(scenario(), simulation=sim, walker=walker, action_rate_limits=[4., 1.5, 1.5, 3.],
+                      observation_noise={"scale": 1, "std": {"joint_position": .01}},
+                      action_noise={"scale": 1, "std": {"vx": 2.}})
+    obs, _ = env.reset()
+    joint = env.observation_slices["joint_position"]
+    history = env.observation_slices["previous_action"]
+    torch.testing.assert_close(obs[:, joint], env.state.robot.joints.position[:, env._g1_indices] + .01)
+    torch.testing.assert_close(env.state.robot.joints.position, sim.initial.robot.joints.position)
+    torch.testing.assert_close(obs[:, history], env.previous_action)
+
+    action = env.previous_action.clone()
+    for _ in range(2):
+        obs, _ = env.step(action)
+    torch.testing.assert_close(walker.calls[0][:, 0], torch.full((2,), .03))
+    torch.testing.assert_close(walker.calls[1][:, 0], torch.full((2,), .06))
+    torch.testing.assert_close(action[:, -3:], torch.zeros(2, 3))
+    torch.testing.assert_close(obs[:, history], env.previous_action)
+
+
 def test_action_rate_limits_start_from_each_reset_pose_and_apply_to_walking_commands():
     sim, walker = FakeSimulation(), FakeWalker()
     env = ChairmanEnv(scenario(), simulation=sim, walker=walker,

@@ -1,0 +1,25 @@
+augmentation:
+  observations:
+    scale: 1.0  # 0 vypnuto, 1 použije uvedené směrodatné odchylky
+    std:
+      joint_position: 0.05        # rad
+      joint_velocity: 0.05        # rad/s
+      base_linear_velocity: 0.05  # m/s
+      base_angular_velocity: 0.05 # rad/s
+      projected_gravity: 0.03
+      pelvis_position: 0.01      # m
+      chair_root_position: 0.05   # m
+      chair_position: 0.05        # m
+      chair_heading: 0.05        # sin/cos
+      chair_velocity: 0.05        # m/s and rad/s
+      hand_positions: 0.009       # m
+      hand_targets: 0.01          # m
+      hand_alignment: 0.005
+      chair_goal: 0.01            # m
+  actions:
+    scale: 1.0
+    std:
+      upper_joints: 0.01  # rad
+      vx: 0.08            # m/s
+      vy: 0.08            # m/s
+      yaw_rate: 0.08      # rad/s

@@ -1,0 +1,18 @@
+extends:
+  - chairman_share/base.yaml
+mode: eval
+environment:
+  num_envs: 48  # paralelní evaluační prostředí
+  reset_curriculum: false
+  enable_disk_load: false
+  enable_disk_save: false
+
+evaluation:
+  model_directory: outputs/chairman_share/g1_chairman_share_20261217_204711_757847_utc
+  checkpoint_pattern: checkpoint_*.pt
+  episodes: 48
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum
+  seed: 1
+  output_directory: null

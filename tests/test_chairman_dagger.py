@@ -49,7 +49,7 @@ def test_replay_wrap_and_resume_keep_contiguous_sequences_per_world():
     torch.testing.assert_close(batch["embedding"][..., 0].float(), code)
 
 
-def _controller(worlds=2, *, capture_rgb=False):
+def _controller(worlds=2, *, capture_rgb=False, augmentation=None):
     robot = SimpleNamespace(
         joints=SimpleNamespace(names=G1_JOINT_NAMES, position=torch.zeros(worlds, 43),
                                velocity=torch.zeros(worlds, 43)),
@@ -68,13 +68,13 @@ def _controller(worlds=2, *, capture_rgb=False):
     def render(_state, selection):
         ids = torch.arange(worlds)[selection]
         renders.append(ids.tolist())
-        return torch.zeros(len(ids), 1, 1, 3)
+        return torch.zeros(len(ids), 1, 1, 3, dtype=torch.uint8)
 
     controller = StudentController(
         env, StudentNet(MODEL), lambda images: images.new_zeros(len(images), EMBEDDING_SIZE),
         SimpleNamespace(render=render),
         {"imu_link": "imu_in_pelvis", "camera_interval_steps": 5, "gs": {"batch_size": 2}},
-        capture_rgb=capture_rgb,
+        capture_rgb=capture_rgb, augmentation=augmentation,
     )
     return controller, renders
 
@@ -111,6 +111,22 @@ def test_online_resets_hidden_and_refreshes_only_the_reset_world():
     inputs = controller.net.recurrent_inputs(observation["embedding"], observation["proprio"])
     expected = controller.net.gru(inputs, torch.stack((previous[0], torch.zeros_like(previous[1]))))
     torch.testing.assert_close(controller.hidden, expected)
+
+
+def test_student_saves_the_augmented_sensors_used_online(monkeypatch):
+    monkeypatch.setattr(torch, "randn_like", torch.ones_like)
+    monkeypatch.setattr(torch, "randn", torch.ones)
+    controller, renders = _controller(worlds=1, capture_rgb=True, augmentation={
+        "observations": {"scale": 1, "std": {"joint_position": .01}},
+        "rgb_brightness_std": .1,
+    })
+    controller.encoder = lambda images: images[:, 0, 0, :1].expand(-1, EMBEDDING_SIZE)
+    _, observation = controller.observe()
+    assert renders == [[0]]
+    assert controller.last_rgb[0, 0].tolist() == [26, 26, 26]
+    torch.testing.assert_close(observation["embedding"], torch.full((1, EMBEDDING_SIZE), 26, dtype=torch.float16))
+    torch.testing.assert_close(observation["proprio"][:, :43], torch.full((1, 43), .01))
+    torch.testing.assert_close(controller.env.state.robot.joints.position, torch.zeros(1, 43))
 
 
 def test_beta_selects_the_whole_action_and_always_records_teacher_targets(tmp_path):
@@ -161,6 +177,7 @@ def test_training_prints_dagger_table_and_keeps_structured_metrics(tmp_path, cap
     rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert [row["iteration"] for row in rows] == [25, 26]
     assert rows[-1]["env_steps"] == 76804 and rows[-1]["imitation_loss"] == 0.125
+    assert 0 < rows[-1]["collection_seconds"] <= rows[-1]["seconds"]
 
 
 def test_each_head_keeps_its_gradient_and_shared_gradients_are_normalized():

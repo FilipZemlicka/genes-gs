@@ -41,8 +41,8 @@ def load_run_config(name, overrides=()):
     cfg = read_yaml_config(name, overrides)
     mode = cfg.get("mode")
     mode_sections = {"train": ("training",), "eval": ("evaluation",), "eval_video": ("evaluation", "video")}
-    if mode not in mode_sections or cfg.get("task") != "chairman":
-        raise ValueError("Run configs require task: chairman and mode: train/eval/eval_video")
+    if mode not in mode_sections or cfg.get("task") not in ("chairman", "chairman_new"):
+        raise ValueError("Run configs require a Chairman task and mode: train/eval/eval_video")
     for section in ("environment", *mode_sections[mode]):
         if section not in cfg:
             raise ValueError(f"{mode} requires a {section} section")
@@ -93,7 +93,7 @@ def load_run_config(name, overrides=()):
 
 def make_run_scenario(cfg):
     from main import make_scenario
-    args = dict(cfg["environment"])
+    args = {**cfg["environment"], "task_name": cfg.get("task", "chairman")}
     if cfg["mode"] == "eval_video":
         video = cfg["video"]
         cameras = args.get("cameras")

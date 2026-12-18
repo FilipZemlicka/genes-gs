@@ -6,7 +6,7 @@ from torch import nn
 from skrl.models.torch import Model, GaussianMixin, DeterministicMixin
 
 
-def mlp(inputs, hidden, outputs, activation, output_gain):
+def mlp(inputs, hidden, outputs, activation, output_gain, *, activate_output=False):
     activations = {'elu': nn.ELU, 'relu': nn.ReLU, 'tanh': nn.Tanh, 'silu': nn.SiLU}
     if activation not in activations or not hidden or any(type(width) is not int or width < 1 for width in hidden):
         raise ValueError('Models require a supported activation and positive hidden dimensions')
@@ -17,7 +17,10 @@ def mlp(inputs, hidden, outputs, activation, output_gain):
     output = nn.Linear(inputs, outputs)
     nn.init.orthogonal_(output.weight, gain=output_gain)
     nn.init.zeros_(output.bias)
-    return nn.Sequential(*layers, output)
+    layers.append(output)
+    if activate_output:
+        layers.append(activations[activation]())
+    return nn.Sequential(*layers)
 
 
 class _ChairmanModel(Model):

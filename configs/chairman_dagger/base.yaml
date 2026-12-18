@@ -1,5 +1,6 @@
 extends:
-  - chairman_skrl/base.yaml
+  - chairman_skrl/scene.yaml
+  - chairman_dagger/noise.yaml
 output_directory: outputs/chairman_dagger
 
 environment:

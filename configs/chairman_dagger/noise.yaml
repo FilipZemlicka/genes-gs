@@ -1,0 +1,16 @@
+augmentation:
+  observations:
+    scale: 0.0  # 0 vypnuto, 1 použije uvedené směrodatné odchylky
+    std:
+      joint_position: 0.01   # rad
+      joint_velocity: 0.05   # rad/s
+      imu_gyro: 0.02         # rad/s
+      projected_gravity: 0.01
+  actions:
+    scale: 0.0
+    std:
+      upper_joints: 0.005  # rad
+      vx: 0.01            # m/s
+      vy: 0.01            # m/s
+      yaw_rate: 0.02      # rad/s
+  rgb_brightness_std: 0.0  # posun jasu každého snímku jako podíl z rozsahu 0–255

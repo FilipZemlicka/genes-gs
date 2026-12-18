@@ -26,11 +26,11 @@ def validate_config(cfg):
         raise ValueError('environment.num_envs is the total and must be divisible by distributed.num_gpus')
 
 
-def launch(config_name, overrides, count):
+def launch(config_name, overrides, count, *, entrypoint='main_skrl.py'):
     available = torch.cuda.device_count()
     if available < count:
         raise ValueError(f'distributed.num_gpus={count}, but only {available} CUDA GPUs are visible')
-    script = Path(__file__).resolve().parents[2] / 'main_skrl.py'
+    script = Path(__file__).resolve().parents[2] / entrypoint
     return subprocess.call([sys.executable, '-m', 'torch.distributed.run', '--standalone',
                             '--nnodes=1', f'--nproc-per-node={count}', str(script),
                             config_name, *overrides])

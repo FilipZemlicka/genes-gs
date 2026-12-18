@@ -3,6 +3,7 @@ extends:
 mode: train
 
 teacher:
+  kind: skrl_ippo  # use chairman_share for a shared teacher checkpoint
   checkpoint: outputs/chairman_skrl/g1_skrl_ippo_multi_gpu_20261211_193750_166439_utc/checkpoint_004608000000.pt
 
 training:
@@ -20,6 +21,6 @@ training:
   learning_rate: 0.0003
   max_grad_norm: 5.0
   save_interval: 25
-  save_replay: true
+  save_replay: false  # keep replay on GPU for training, omit it from checkpoints
   tensorboard: true
   checkpoint: null  # optional student checkpoint for resume

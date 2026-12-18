@@ -1,0 +1,52 @@
+extends:
+  - chairman_share/policy.yaml
+  - chairman_share/noise.yaml
+
+task: chairman
+debug: false
+debug_actions:
+  command: [0.8, 0.0, 0.0]  # vx, vy [m/s], yaw_rate [rad/s], robot frame
+  joint_positions: {}       # named upper-body joints [rad]; remaining joints use initial pose
+output_directory: outputs/chairman_share
+environment:
+  backend: cuda
+  headless: true
+  free_base: true
+  seed: 1
+  dt: 0.005  # fyzikální krok v sekundách
+  decimation: 4  # počet fyzikálních kroků na jeden řídicí krok
+  env_spacing: [3.0, 3.0]
+  robot: g1
+  robot_position: null  # optional override of the named robot's spawn position
+  assets:
+    chair:
+      model: chair
+      file: null  # optional override of the named asset's physical model
+  room: null  # use room for the scanned background in a visual run
+  cameras:
+    evaluation:
+      enabled: false  # video.camera activates this camera in video mode
+      position: [2.6, -3.0, 1.9]
+      look_at: [0.45, 0.0, 0.8]
+      up: [0.0, 0.0, 1.0]
+      width: 640
+      height: 480
+      fov: 60.0
+    student:
+      enabled: false  # video.gs.camera can activate the head-mounted camera
+      link: head_link
+      position: [0.12, 0.0, 0.5]
+      look_at: [1.12, 0.0, 0.25]
+      width: 640
+      height: 480
+      fov: 60.0
+  motion_checkpoint: data/robot/g1/policies/motion.pt
+  stage_time_limits: [16, 8, 6, 16, 4, 4]
+  reset_curriculum: true
+  snapshot_probability: 0.1
+  snapshot_capacity: 600
+  stage0_reset_probability: 0.2
+  enable_disk_load: false
+  enable_disk_save: false
+  disk_save_probability: 0.01
+  snapshot_directory: outputs/snapshots/chairman

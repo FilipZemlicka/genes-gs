@@ -1,0 +1,19 @@
+extends:
+  - chairman_share/base.yaml
+mode: train
+
+distributed:
+  num_gpus: 2  # one process per visible CUDA device on this machine
+  nccl_p2p: false  # keep NCCL's default or the job's setting; false disables direct GPU transfers
+
+environment:
+  num_envs: 15000  # celkem přes všechny GPU
+  headless: true
+
+training:
+  model_name: g1_chairman_share_multi_gpu
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  tensorboard: true
+  checkpoint: null

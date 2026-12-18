@@ -19,6 +19,7 @@ import torch
 
 from core import Scenario, SceneState
 from configs.g1 import G1_JOINT_NAMES, LEG_JOINT_NAMES, UPPER_JOINT_NAMES
+from utils.augmentation import GaussianNoise
 from utils.urdf import read_joint_limits
 from utils.modules import integration
 from utils.walk import DEFAULT_CHECKPOINT, WalkingController
@@ -60,7 +61,7 @@ class ChairmanEnv:
                  decimation=4, observation_fields=DEFAULT_OBSERVATIONS,
                  chair_name="chair", chair_link="base_link",
                  hand_link="right_hand_palm_link", simulation=None, walker=None, auto_reset=True,
-                 reward_config=None, action_rate_limits=None):
+                 reward_config=None, action_rate_limits=None, observation_noise=None, action_noise=None):
         if type(decimation) is not int or decimation < 1:
             raise ValueError("decimation must be a positive integer")
         if type(auto_reset) is not bool:
@@ -115,6 +116,10 @@ class ChairmanEnv:
             low = torch.cat((torch.tensor(lower[12:], device=self.device), -max_command))
             high = torch.cat((torch.tensor(upper[12:], device=self.device), max_command))
             self.action_space = ContinuousSpace((self.num_actions,), low, high)
+            self._action_noise = GaussianNoise({
+                "upper_joints": slice(0, len(UPPER_JOINT_NAMES)),
+                **{name: slice(i, i + 1) for i, name in enumerate(self.action_names[-3:], len(UPPER_JOINT_NAMES))},
+            }, low, action_noise)
             self._max_action_delta = None
             if action_rate_limits is not None:
                 upper_rate, *command_rates = action_rate_limits
@@ -138,6 +143,7 @@ class ChairmanEnv:
                 self.observation_slices[field] = slice(offset, offset+width)
                 offset += width
             self.num_observations = offset
+            self._observation_noise = GaussianNoise(self.observation_slices, low, observation_noise)
             self.observation_space = ContinuousSpace(
                 (offset,), torch.full((offset,), -torch.inf, device=self.device),
                 torch.full((offset,), torch.inf, device=self.device))
@@ -198,6 +204,7 @@ class ChairmanEnv:
         expected = (self.num_envs, self.num_actions)
         if actions.shape != expected or not torch.isfinite(actions).all():
             raise ValueError(f"Network output must be finite with shape {expected}")
+        actions = self._action_noise(actions)
         actions = torch.maximum(torch.minimum(actions, self.action_space.high), self.action_space.low)
         previous_actions = self.previous_action.clone()
         if self._max_action_delta is not None:
@@ -288,7 +295,7 @@ class ChairmanEnv:
 
     def get_observations(self) -> torch.Tensor:
         values = self._observation_values()
-        return torch.cat([values[field] for field in self.observation_fields], dim=-1).clone()
+        return self._observation_noise(torch.cat([values[field] for field in self.observation_fields], dim=-1))
 
     def get_state(self, *, render_cameras=False, include_contacts=None,
                   include_link_inertials=None) -> SceneState:

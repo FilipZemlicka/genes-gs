@@ -71,6 +71,7 @@ def make_scenario(args) -> Scenario:
         num_envs=args.num_envs, env_spacing=tuple(getattr(args,"env_spacing",(3.,3.))), dt=getattr(args,"dt",.005),
         backend=args.backend, seed=args.seed,
         headless=args.headless, real_time=not args.headless,
+        task_name=getattr(args, "task_name", "chairman"),
         stage_time_limits=tuple(getattr(args,"stage_time_limits",DEFAULT_STAGE_TIME_LIMITS)),
         snapshot_probability=getattr(args,"snapshot_probability",.1),
         snapshot_capacity_per_stage=getattr(args,"snapshot_capacity",1024),
@@ -151,7 +152,7 @@ def run(args):
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("config", nargs="?", help="Run config, e.g. chairman/train_ppo or chairman_dagger/train")
+    parser.add_argument("config", nargs="?", help="Run config, e.g. chairman_share/train or chairman_dagger/train")
     parser.add_argument("overrides", nargs="*", help="YAML overrides: environment.num_envs=2 training.iterations=1")
     parser.add_argument("--print-config", action="store_true")
     parser.add_argument("--backend", choices=("cuda", "cpu"), default="cuda")
@@ -202,8 +203,11 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     if args.config:
-        if args.config.split("/", 1)[0] == "chairman_dagger":
+        family = args.config.split("/", 1)[0]
+        if family == "chairman_dagger":
             from policy.dagger.run import load_config as load_run_config, run as run_experiment
+        elif family == "chairman_share":
+            from policy.share.run import load_config as load_run_config, run as run_experiment
         else:
             from utils.experiment import load_run_config, run_experiment
         overrides = list(args.overrides)
@@ -214,6 +218,9 @@ if __name__ == "__main__":
             import yaml
             print(yaml.safe_dump(config, sort_keys=False))
         else:
-            run_experiment(config)
+            if family == "chairman_share":
+                run_experiment(config, config_name=args.config, overrides=overrides)
+            else:
+                run_experiment(config)
     else:
         run(args)

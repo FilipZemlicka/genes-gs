@@ -17,13 +17,15 @@ from policy.layout import ACTION_GROUPS, observation_fields, observation_indices
 
 
 class ChairmanEnvSK(MultiAgentEnvWrapper):
+    core_type = ChairmanEnv
+
     def __init__(self, scenario, policy_config, *, environment=None, debug=False,
                  debug_command=(.3, 0., 0.), debug_joint_positions=None, **env_options):
         if type(debug) is not bool:
             raise ValueError('debug must be boolean')
         if set(policy_config.get('policies', {})) != set(ACTION_GROUPS):
             raise ValueError('ChairmanEnvSK requires exactly the six Chairman policies')
-        core = environment if environment is not None else ChairmanEnv(
+        core = environment if environment is not None else self.core_type(
             scenario, observation_fields=observation_fields(policy_config),
             reward_config=policy_config, **env_options)
         super().__init__(core)

@@ -8,6 +8,7 @@ from torch import nn
 
 from configs.g1 import G1_JOINT_NAMES
 from policy.layout import ACTION_GROUPS
+from utils.augmentation import GaussianNoise, nonnegative, rgb_brightness_noise
 from utils.config import ROOT
 from utils.training_console import DAggerConsole
 from utils.walk import WalkingController
@@ -19,7 +20,7 @@ from .student_net import EMBEDDING_SIZE
 class StudentController:
     """Online RGB, sensor and per-environment recurrent state."""
 
-    def __init__(self, env, net, encoder, renderer, settings, *, capture_rgb=False):
+    def __init__(self, env, net, encoder, renderer, settings, *, capture_rgb=False, augmentation=None):
         self.env, self.net, self.encoder, self.renderer = env, net, encoder, renderer
         if capture_rgb and env.num_envs != 1:
             raise ValueError("Student FPV recording requires one environment")
@@ -33,6 +34,16 @@ class StudentController:
         self.imu = env.state.robot.links.names.index(settings["imu_link"])
         world_gravity = torch.tensor(env.scenario.gravity, dtype=torch.float32, device=env.device)
         self.gravity = nn.functional.normalize(world_gravity, dim=0)
+        augmentation = {} if augmentation is None else augmentation
+        joint_count = len(G1_JOINT_NAMES)
+        self.proprio_noise = GaussianNoise({
+            "joint_position": slice(0, joint_count),
+            "joint_velocity": slice(joint_count, 2 * joint_count),
+            "imu_gyro": slice(2 * joint_count, 2 * joint_count + 3),
+            "projected_gravity": slice(2 * joint_count + 3, 2 * joint_count + 6),
+        }, world_gravity, augmentation.get("observations"))
+        self.rgb_brightness_std = nonnegative(augmentation.get("rgb_brightness_std", 0),
+                                             "augmentation.rgb_brightness_std")
         self.indices = {name: torch.tensor([env.action_names.index(action) for action in names], device=env.device)
                         for name, names in ACTION_GROUPS.items()}
         self.action_order = torch.cat(list(self.indices.values())).argsort()
@@ -57,8 +68,9 @@ class StudentController:
         gyro = WalkingController.rotate_world_to_body(pose, robot.links.angular_velocity[:, self.imu])
         # Robot-frame direction of gravity from the IMU orientation estimate.
         gravity = WalkingController.rotate_world_to_body(pose, self.gravity.expand_as(gyro))
-        return torch.cat((robot.joints.position.index_select(1, self.joint_ids),
-                          robot.joints.velocity.index_select(1, self.joint_ids), gyro, gravity), dim=-1)
+        proprio = torch.cat((robot.joints.position.index_select(1, self.joint_ids),
+                             robot.joints.velocity.index_select(1, self.joint_ids), gyro, gravity), dim=-1)
+        return self.proprio_noise(proprio)
 
     def _refresh_images(self, resets):
         if self.tick % self.interval == 0:
@@ -68,7 +80,7 @@ class StudentController:
         for start in range(0, len(worlds), self.image_batch):
             end = min(start + self.image_batch, len(worlds))
             selection = slice(start, end) if isinstance(worlds, range) else worlds[start:end]
-            rgb = self.renderer.render(self.env.state, selection)
+            rgb = rgb_brightness_noise(self.renderer.render(self.env.state, selection), self.rgb_brightness_std)
             self.embedding[selection] = self.encoder(rgb).to(self.embedding.dtype)
             if self.capture_rgb:
                 self.last_rgb = rgb[0]
@@ -184,6 +196,7 @@ class ChairmanDAgger:
         temporary = path.with_suffix(".pt.tmp")
         payload = {
             "kind": "chairman_dagger", "schema": 1,
+            "task_name": self.cfg.get("task", "chairman"),
             "student": self.net.state_dict(), "encoder": self.controller.encoder.state_dict(),
             "student_config": self.cfg["student"], "teacher_policy_config": self.teacher_policy_config,
             "teacher_checkpoint": self.cfg["teacher"]["checkpoint"], "signature": self.controller.signature,
@@ -228,7 +241,8 @@ class ChairmanDAgger:
             self.iteration += 1
             metrics = {"iteration": self.iteration, "env_steps": self.env_steps,
                        "beta": beta, "teacher_fraction": actual, "samples": self.replay.size * self.env.num_envs,
-                       "seconds": perf_counter() - start, "head_mse": losses}
+                       "collection_seconds": collection_seconds, "seconds": perf_counter() - start,
+                       "head_mse": losses}
             if losses:
                 metrics["imitation_loss"] = sum(losses.values()) / len(losses)
             with (self.output / "metrics.jsonl").open("a") as handle:

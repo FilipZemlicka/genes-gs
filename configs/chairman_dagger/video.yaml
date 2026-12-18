@@ -7,7 +7,7 @@ environment:
   headless: false
 
 video:
-  checkpoint: checkpoint_000000080000.pt  # newest matching student checkpoint unless set explicitly
+  checkpoint: checkpoint_000062720000.pt  # newest matching student checkpoint unless set explicitly
   output: null
   view: third_person
   camera: evaluation

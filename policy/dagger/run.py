@@ -16,7 +16,7 @@ from utils.experiment import load_run_config, make_run_scenario, project_path, r
 
 def load_config(name, overrides=()):
     cfg = load_run_config(name, overrides)
-    cfg.pop("policy", None)  # The scene is shared with skrl; policy settings come from the checkpoint.
+    cfg.pop("policy", None)  # Teacher policy settings come from the checkpoint.
     student = cfg["student"]
     for key in ("gru_size", "camera_interval_steps"):
         if type(student[key]) is not int or student[key] < 1:
@@ -37,6 +37,8 @@ def load_config(name, overrides=()):
         raise ValueError("video.save_gs_fpv must be boolean")
     if cfg["mode"] == "train":
         training = cfg["training"]
+        if cfg["teacher"].get("kind", "skrl_ippo") not in ("skrl_ippo", "chairman_share"):
+            raise ValueError("teacher.kind must be skrl_ippo or chairman_share")
         for key in ("replay_steps", "sequence_length", "minibatch_sequences", "updates_per_iteration"):
             if type(training[key]) is not int or training[key] < 1:
                 raise ValueError(f"training.{key} must be a positive integer")
@@ -102,11 +104,22 @@ def _evaluation_checkpoints(cfg):
     return directory, checkpoints if cfg["mode"] == "eval" else checkpoints[-1:]
 
 
+def _teacher_backend(kind):
+    if kind == "chairman_share":
+        from env.chairman_env_share import ChairmanEnvShare
+        from policy.share.ppo import SharedPPO, checkpoint_metadata
+
+        return ChairmanEnvShare, SharedPPO, checkpoint_metadata
+
+    from env.chairman_env_sk import ChairmanEnvSK
+    from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
+
+    return ChairmanEnvSK, SkrlIPPO, checkpoint_metadata
+
+
 def run(cfg):
     from bridge.cuda_renderer import CUDAPoseBridge, prepare_cuda_backend
     from configs.g1 import with_unitree_upper_body_pd
-    from env.chairman_env_sk import ChairmanEnvSK
-    from policy.skrl.ippo import SkrlIPPO, checkpoint_metadata
     from .dagger import ChairmanDAgger, StudentController
     from .student_net import FrozenResNet18, StudentNet
 
@@ -119,16 +132,20 @@ def run(cfg):
     saved = None
     if mode == "train":
         teacher_path = project_path(cfg["teacher"]["checkpoint"])
+        env_class, expert_class, checkpoint_metadata = _teacher_backend(cfg["teacher"].get("kind", "skrl_ippo"))
         teacher = checkpoint_metadata(teacher_path)
         teacher_config = teacher["policy_config"]
+        cfg = {**cfg, "task": teacher.get("task_name", "chairman")}
         if training["checkpoint"]:
             saved = _student_checkpoint(project_path(training["checkpoint"]))
-            if saved["teacher_policy_config"] != teacher_config:
+            if saved["teacher_policy_config"] != teacher_config or saved.get("task_name", "chairman") != cfg["task"]:
                 raise ValueError("The teacher policies differ from the DAgger checkpoint")
     else:
         directory, checkpoints = _evaluation_checkpoints(cfg)
         saved = _student_checkpoint(checkpoints[0][1])
         teacher_config = saved["teacher_policy_config"]
+        cfg = {**cfg, "task": saved.get("task_name", "chairman")}
+        env_class, _, _ = _teacher_backend(teacher_config.get("name", "skrl_ippo"))
         # Evaluation follows the trained sensor/architecture settings. GPU resource limits
         # can be changed on the evaluation machine without changing those observations.
         student = {**saved["student_config"], "gs": {**saved["student_config"]["gs"],
@@ -151,11 +168,13 @@ def run(cfg):
         scenario = replace(scenario, robot=with_unitree_upper_body_pd(scenario.robot))
     print("Preparing gsplat CUDA extension (first run may compile it)...", flush=True)
     prepare_cuda_backend(scenario, student["gs"])
+    augmentation = cfg.get("augmentation", {})
     with ExitStack() as stack:
-        adapter = stack.enter_context(ChairmanEnvSK(
+        adapter = stack.enter_context(env_class(
             scenario, teacher_config, decimation=cfg["environment"]["decimation"],
             motion_checkpoint=project_path(cfg["environment"]["motion_checkpoint"]),
             action_rate_limits=control.get("action_rate_limits"),
+            action_noise=augmentation.get("actions"),
             auto_reset=mode != "eval_video" or not cfg["video"]["stop_on_done"],
         ))
         env = adapter.core
@@ -164,12 +183,13 @@ def run(cfg):
         encoder = FrozenResNet18(pretrained=saved is None,
                                  weights_path=project_path(pretrained) if pretrained else None).to(env.device)
         net = StudentNet(student).to(env.device)
-        controller = StudentController(env, net, encoder, renderer, student, capture_rgb=record_fpv)
+        controller = StudentController(env, net, encoder, renderer, student, capture_rgb=record_fpv,
+                                       augmentation=augmentation)
         if saved is not None:
             _load_student(controller, saved)
 
         if mode == "train":
-            expert = SkrlIPPO(adapter, teacher_config, rollout_steps=teacher["rollout_steps"], training=False)
+            expert = expert_class(adapter, teacher_config, rollout_steps=teacher["rollout_steps"], training=False)
             expert.load(teacher_path, restore_rng=False)
             for actor in expert.models.values():
                 actor.eval()
@@ -194,11 +214,14 @@ def run(cfg):
             settings = cfg["evaluation"]
             output = (project_path(settings["output_directory"]) if settings["output_directory"]
                       else directory / f"evaluation_{stamp()}")
+            output.mkdir(parents=True, exist_ok=True)
+            (output / "config.yaml").write_text(yaml.safe_dump({**cfg, "student": student}, sort_keys=False))
             summaries, episodes = [], []
             for index, (_, path) in enumerate(checkpoints):
                 if index:
                     saved = _student_checkpoint(path)
-                    if saved["teacher_policy_config"] != teacher_config:
+                    if (saved["teacher_policy_config"] != teacher_config
+                            or saved.get("task_name", "chairman") != cfg["task"]):
                         raise ValueError("Checkpoints in one evaluation must share the same task configuration")
                     _load_student(controller, saved)
                 seed_all(settings["seed"])

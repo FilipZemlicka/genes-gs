@@ -1,0 +1,54 @@
+extends:
+  - chairman_share/base.yaml
+mode: eval_video
+environment:
+  num_envs: 1  # video používá jedno prostředí
+  headless: false  # record without opening a viewer
+  room: room
+  reset_curriculum: false
+  enable_disk_load: false
+  enable_disk_save: false
+
+evaluation:
+  model_directory: outputs/chairman_share/g1_chairman_share_20261218_110739_358073_utc
+  checkpoint_pattern: checkpoint_000096000000.pt
+  episodes: 48
+  total_step_cap: 5000
+  count_timeouts_as_failures: true
+  reward_aggregation: sum
+  seed: 1
+  output_directory: null
+
+video:
+  checkpoint: null
+  output: null
+  view: third_person
+  seconds: 50.0
+  stop_on_done: true
+  fps: 50  # one frame per control step at the default 50 Hz
+  table: true  # enable the live joint table
+  diagnostic_graphs: true  # save reward plots by stage and policy totals for the first episode
+  render_GS: false  # enable a live GS preview alongside the Genesis video
+  gs:
+    backend: cuda  # in-process CUDA; worker uses the external GS-Playground Python
+    batch_size: 4  # maximum number of worlds rasterized per batch
+    sh_degree: null  # use each PLY's full color model; 0 uses view-independent colors
+    radius_clip: 0.0  # skip Gaussians up to this radius in pixels
+    camera: evaluation  # fixed third-person view; use student for the head-mounted view
+    camera_overrides:
+      evaluation:  # inside the scanned room, shared with the Genesis evaluation camera
+        position: [-0.5, -2.1, 1.8]
+        look_at: [-1.05, 0.0, 0.75]
+    gs_root: ../gs_playground
+    python: ../gs_playground/.venv/bin/python
+    cuda_home: null  # use CUDA_HOME or the simulation environment's toolkit
+    timeout_seconds: 600
+    compile_jobs: 2
+  camera: evaluation
+  width: 1280  # optional override for the selected camera
+  height: 720  # optional override for the selected camera
+  fov: null
+  robot:
+    link: head_link
+    position_offset: [0.12, 0.0, 0.5]
+    look_at_offset: [1.12, 0.0, 0.25]

@@ -67,14 +67,36 @@ chronologické kroky ze stejného envu. Před částí s lossem GRU přepočít�
 platí i uprostřed sekvence. Po změně vah se živá paměť obnoví přepočtem
 posledních `burn_in` kroků.
 
-Checkpointy jsou v `outputs/chairman_dagger`. `training.checkpoint` obnoví
-studenta, optimizér, počítadlo beta a volitelně replay. Obnovení replay
-vyžaduje stejný počet světů. Nový běh začne s čerstvě resetovanou simulací.
-Hodnota `training.save_replay=false` zmenší checkpoint a při resume začne
-nový replay. V evaluaci robota řídí student.
+Checkpointy jsou v `outputs/chairman_dagger`. Ve výchozím nastavení se replay
+používá pro učení na GPU a checkpoint ho vynechá. `training.checkpoint` obnoví
+studenta, optimizér, počítadlo beta a replay, pokud ho načítaný checkpoint obsahuje.
+Obnovení uloženého replaye vyžaduje stejný počet světů. Simulace se po obnovení
+resetuje. V evaluaci robota řídí student.
 
 Terminál zobrazuje beta, skutečný podíl řízení teachera a studenta,
 rychlost sběru a MSE každé hlavy i průměr. Změny v závorce se počítají vůči
 průměru předchozích až deseti iterací. Živý terminál tabulku překresluje.
 Při přesměrování výstupu se vypíše první, každá padesátá a poslední iterace.
-`metrics.jsonl` ukládá metriky každé iterace.
+`metrics.jsonl` ukládá metriky každé iterace včetně doby sběru
+(`collection_seconds`) a doby sběru a učení dohromady (`seconds`).
+
+## Měření propustnosti na A40
+
+Spusť každý test samostatně na jedné GPU, se stejnou scénou a nastavením kamery.
+Pro první měření použij 128 kroků replaye na env. Při 5 000 envech zabere
+samotný replay zhruba 1,22 GiB. S výchozími 512 kroky by zabral 4,87 GiB.
+Při kratší historii ověř kvalitu studenta při evaluaci.
+
+```bash
+python main.py chairman_dagger/train environment.num_envs=5000 \
+  student.gs.batch_size=4 training.replay_steps=128 training.iterations=20
+```
+
+Se stejnou dávkou renderu porovnej 1 000, 2 500, 4 000 a 5 000 envů. Pro počet
+envů s nejvyšší propustností a rezervou VRAM vyzkoušej dávky renderu 4, 8 a 16.
+V alokaci průběžně zaznamenávej paměť a využití GPU, například příkazem
+`nvidia-smi --query-gpu=timestamp,memory.used,utilization.gpu,power.draw --format=csv -l 1`.
+Porovnej medián `rollout_steps × num_envs / seconds` z iterací 6–20 a špičku
+paměti ze vzorků. Vybranou konfiguraci ověř delším během, který zahrne
+checkpointy a fázi, ve které většinu akcí vybírá student. Při 5 000 iteracích
+a `training.save_interval=100` zabere 50 checkpointů přibližně 2,9 GB.

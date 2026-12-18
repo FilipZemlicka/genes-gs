@@ -1,0 +1,14 @@
+extends:
+  - chairman_share/base.yaml
+mode: train
+
+environment:
+  num_envs: 3000  # paralelní prostředí na jedné GPU
+
+training:
+  model_name: g1_chairman_share
+  iterations: 1000
+  rollout_steps: 32
+  save_interval: 50
+  tensorboard: true
+  checkpoint: null

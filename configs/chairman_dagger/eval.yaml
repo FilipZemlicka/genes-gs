@@ -3,7 +3,7 @@ extends:
 mode: eval
 
 evaluation:
-  model_directory: outputs/chairman_dagger/g1_visual_dagger_20261215_153023_474689_utc  # newest student run with checkpoints
+  model_directory: outputs/chairman_dagger/g1_visual_dagger_20261215_171535_372922_utc  # newest student run with checkpoints
   checkpoint_pattern: checkpoint_*.pt
   episodes: 8
   total_step_cap: 5000

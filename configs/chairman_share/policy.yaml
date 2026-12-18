@@ -1,0 +1,113 @@
+policy:
+  name: chairman_share
+  control:
+    pd_profile: unitree_rl_lab
+    action_rate_limits: [4.0, 1.5, 1.5, 3.0]
+  observations:
+    - joint_position
+    - joint_velocity
+    - base_linear_velocity
+    - base_angular_velocity
+    - projected_gravity
+    - pelvis_position
+    - chair_root_position
+    - chair_position
+    - chair_heading
+    - chair_velocity
+    - hand_positions
+    - hand_targets
+    - hand_alignment
+    - chair_goal
+    - previous_action
+    - stage
+    - stage_progress
+  actor_hidden_dims: [256, 192]
+  head_hidden_dims:
+    right_arm: [96]
+    right_fingers: [32]
+    left_arm: [96]
+    left_fingers: [32]
+    waist: [32]
+    walking: [96]
+  critic_hidden_dims: [320, 256, 224]
+  activation: elu
+  initial_std: 0.5
+  ppo:
+    learning_rate: 0.0003
+    learning_epochs: 4
+    mini_batches: 4
+    discount_factor: 0.99
+    gae_lambda: 0.95
+    grad_norm_clip: 1.0
+    ratio_clip: 0.2
+    entropy_loss_scale: 0.005
+    value_loss_scale: 0.5
+
+  reward_terms:
+    PullChairReward:
+      params:
+        stop_inside_goal: true
+    Stage3ReverseVelocityReward:
+      params:
+        stop_inside_goal: true
+
+  # Kladné váhy přidávají odměnu, záporné penalizují. 0.0 vypne daný člen.
+  reward_weights:
+    waist:
+      CenteredUpperBodyCOMReward: 1.0
+      FaceChairAllStagesReward: 0.3
+      TerminationCfg: -10.0
+      WaistVelocityPenalty: -0.2
+      PolicyDeltaAction_waist: -0.7
+      PulledChairStillnessReward: -0.1
+
+    walking:
+      DirectionStageProgressReward: 1.0
+      ApproachAndStandReward: 1.0
+      PelvisFacingChairReward: 0.5
+      StayNearAnchorReward: 0.5
+      Stage3ReverseVelocityReward: 2.0
+      PullChairReward: 1.25
+      KeepChairStillPenaltyWalk: -1.0
+      PolicyDeltaAction_walking: -0.3
+      PulledChairStillnessReward: -0.1
+
+    left_arm:
+      ArmStageProgressReward: 1.0
+      LeftStage0ArmPoseReward: 1.0
+      LeftHandDistanceReward: 1.0
+      LeftHandOrientationReward: 1.0
+      PullChairReward: 0.25
+      KeepChairStillPenaltyArms: -1.0
+      LeftArmVelocityPenalty: -0.1
+      LeftStage3HandDriftPenalty: -0.1
+      PolicyDeltaAction_left_arm: -0.2
+      PulledChairStillnessReward: -0.1
+
+    right_arm:
+      ArmStageProgressReward: 1.0
+      RightStage0ArmPoseReward: 1.0
+      RightHandDistanceReward: 1.0
+      RightHandOrientationReward: 1.0
+      PullChairReward: 0.25
+      KeepChairStillPenaltyArms: -1.0
+      RightArmVelocityPenalty: -0.1
+      RightStage3HandDriftPenalty: -0.1
+      PolicyDeltaAction_right_arm: -0.2
+      PulledChairStillnessReward: -0.1
+
+    left_fingers:
+      FingerStageProgressReward: 0.5
+      LeftOpenFingersReward: 0.5
+      LeftStage2FingerJointPositionReward: 1.0
+      LeftReleaseFingersReward: 1.0
+      PolicyDeltaAction_left_fingers: -0.1
+      PulledChairStillnessReward: -0.1
+
+    right_fingers:
+      FingerStageProgressReward: 0.5
+      RightOpenFingersReward: 0.5
+      RightStage2FingerJointPositionReward: 1.0
+      RightReleaseFingersReward: 1.0
+      PolicyDeltaAction_right_fingers: -0.1
+      PulledChairStillnessReward: -0.1
